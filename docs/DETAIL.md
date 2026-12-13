@@ -3,7 +3,8 @@
 Everything here was checked against the installed harness
 (`DeepSeek Harness 0.2.2-rc.2`, `…/resources/app.asar/dsh/node_modules/@deepseek-ai/…`), not against
 a remembered API. File and line references point at the shipped package sources inside that ASAR.
-0.5.1 re-verified the plugin on `0.2.2-rc.5` with no code changes — see
+0.5.2 re-verified the plugin on `0.3.0-rc.1` with no code changes — see
+[§7.5](#75-re-verified-on-dsh-030-rc1-052). 0.5.1 did the same for `0.2.2-rc.5` — see
 [§7.4](#74-re-verified-on-dsh-022-rc5-051).
 
 - [1. Scope](#1-scope)
@@ -524,6 +525,37 @@ Not re-done in this pass: the authenticated live round trips of §7.2 (the Deskt
 `401` without its session token, and the bundle URL needs the boot config's `rev`), so no fresh
 end-to-end delivery was performed on RC5 here. Every item in §7.3 still stands. The 0.5.1 claim is
 "loads and runs on RC5, full suite green", not "re-delivered live on RC5".
+
+<a id="75-re-verified-on-dsh-030-rc1-052"></a>
+### 7.5 Re-verified on DSH 0.3.0-rc.1 (0.5.2)
+
+2026-12-13, against the installed harness: `dsh --version` reports `0.3.0-rc.1`, and the ASAR's
+`dsh/desktop-runtime.json` and `dsh/package.json` both carry `"version": "0.3.0-rc.1"`. No code
+changed for this release; `engines.dsh` (`>=0.2.2-rc.2`) already admits 0.3.0.
+
+Observed:
+
+1. `npm test` — 95 tests passing (65 core, 29 client, 1 Host wrapper running 329 assertions);
+   `npm run check` — passes (117 literal locale keys of 167 defined, 229 216 bundle bytes).
+2. The running Desktop GUI's composer shows the plugin's orange **Schedule** button, so the Client
+   half registers and renders under 0.3.0-rc.1.
+3. A throwaway `web` profile under a temporary `DSH_HOME` was given a real copy of the package (a
+   symlinked local install resolves imports from the source tree and cannot see DSH's shared
+   packages, so it is not a valid compatibility test). With the `dsh-desktop-host` bundle added:
+   `dsh --profile web --dump-config` composes the `dsh-scheduled-message` layer and its inserted
+   patch row; the served boot config lists `dsh-scheduled-message/client.js`.
+4. The Host half's `apply` and its `ctx.inject` callback both fired in that boot. After loading the
+   page with its session token, `GET /api/dsh-scheduled-message/list-all`, `/targets` and
+   `/repeating` each answered HTTP 200 with the documented `{ ok: true, value }` envelope.
+5. The service methods the plugin calls were checked against the shipped 0.3.0 sources:
+   `sessionController.create/prompt/list/resolveAgent`, `attachments.saveImages/readImage/
+   saveFileStream/readFileStream/imageLimits`, `fileUploads.uploadStream/resolve`, and
+   `defineDomain/domainTable` from `dsh-storage-domain`. All signatures still match.
+
+Not re-done in this pass: the authenticated live delivery round trips of §7.2 and the GUI actions of
+§7.3 (dialog, tab, editor) — CUA observation was available but system input was disabled, so
+only the rendered button could be seen. Every item in §7.3 still stands. The 0.5.2 claim is "loads,
+registers and answers on 0.3.0-rc.1, full suite green", not "re-delivered live on 0.3.0-rc.1".
 
 <a id="8-deviations-from-planmd"></a>
 ## 8. Deviations from PLAN.md

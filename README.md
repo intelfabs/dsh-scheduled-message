@@ -94,7 +94,8 @@ adds it to `dsh.profile.bundles` as well. Then restart DSH.
 The market card does the same thing in one click: **Plugins** → **Discover**, search *scheduled
 message*.
 
-Needs DSH `0.2.2-rc.2` or newer (`engines.dsh`), and is verified on `0.2.2-rc.5` — see [Status](#status).
+Needs DSH `0.2.2-rc.2` or newer (`engines.dsh`), and is verified on `0.2.2-rc.5` and `0.3.0-rc.1` —
+see [Status](#status).
 
 ### Without a package manager
 
@@ -187,8 +188,16 @@ npm run check     # static gates
 
 ## Status
 
-`0.5.1`. 65 core tests, 29 client tests, one Host wrapper running 329 assertions, the static gates
+`0.5.2`. 65 core tests, 29 client tests, one Host wrapper running 329 assertions, the static gates
 and the standalone Host smoke test (329 assertions) all pass.
+
+0.5.2 is a compatibility release: **verified on DSH `0.3.0-rc.1`**, with no code changes. The full
+suite and the static gates pass, the Schedule button renders in the running Desktop GUI, and a
+throwaway 0.3.0 profile composes the patch, serves the client bundle, activates the Host half and
+answers its API routes with valid envelopes. The service signatures the plugin calls were checked
+against the shipped 0.3.0 sources. `engines.dsh` (`>=0.2.2-rc.2`) already admits 0.3.0
+([`docs/DETAIL.md` §7.5](docs/DETAIL.md#75-re-verified-on-dsh-030-rc1-052)). As before, this is a
+"loads and answers" verification, not a fresh authenticated delivery round trip.
 
 0.5.1 is a compatibility release: **verified on DSH `0.2.2-rc.5`**, with no code changes. The full
 suite and the static gates pass on it, the copy the Desktop profile loads is byte-identical to this

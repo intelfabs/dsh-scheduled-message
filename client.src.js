@@ -54,6 +54,12 @@ export function createClientPlugin(require) {
     'too-many-pending': 'error.tooManyPending',
     'unknown-workspace': 'error.unknownWorkspace',
     'repeat-with-new-conversation': 'error.repeatWithNewConversation',
+    'invalid-auto-continue': 'error.invalidAutoContinue',
+    'auto-continue-with-repeat': 'error.autoContinueWithRepeat',
+    'not-auto': 'error.notAuto',
+    'not-exhausted': 'error.notExhausted',
+    'not-active': 'error.notActive',
+    'auto-limit': 'error.autoLimit',
     'invalid-images': 'error.invalidImages',
     'invalid-request': 'error.generic',
     conflict: 'editor.conflict',
@@ -502,6 +508,63 @@ export function createClientPlugin(require) {
   }
 
   /**
+   * Describe the automatic-continuation guard of one record for the UI.
+   *
+   * Pure: returns a locale key and its parameters rather than text, so the
+   * card, the composer strip and the tests all read the same lifecycle. The
+   * wording never claims a running turn finished: only a completed turn makes
+   * `done`, and an accepted continuation stays `sending` until its own
+   * `turn/end` says otherwise.
+   * @param record - wire or stored record.
+   * @returns `{ state, key, params, tone }`, or null when there is nothing to show.
+   */
+  function autoContinueView(record) {
+    const auto = record?.autoContinue
+    if (auto === null || auto === undefined || typeof auto !== 'object') return null
+    const max = Number.isInteger(auto.max) && auto.max > 0 ? auto.max : 0
+    const attempts = Number.isInteger(auto.attempts) && auto.attempts >= 0 ? auto.attempts : 0
+    if (max === 0) return null
+    if (record.status === 'pending' || record.status === 'sending') {
+      return { state: 'planned', key: 'auto.planned', params: { max }, tone: 'muted' }
+    }
+    if (record.status !== 'sent') return null
+    switch (auto.state) {
+      case 'armed':
+        return { state: 'armed', key: 'auto.statusArmed', params: { max }, tone: 'active' }
+      case 'waiting':
+        return {
+          state: 'waiting',
+          key: 'auto.statusWaiting',
+          params: { next: Math.min(attempts + 1, max), max },
+          tone: 'active',
+          nextAttemptAt: typeof auto.nextAttemptAt === 'string' ? auto.nextAttemptAt : null,
+        }
+      case 'sending':
+        return {
+          state: 'sending',
+          key: 'auto.statusSending',
+          params: { attempt: Math.max(attempts, 1), max },
+          tone: 'active',
+        }
+      case 'done':
+        return attempts > 0
+          ? { state: 'done', key: 'auto.statusDone', params: { attempts }, tone: 'done' }
+          : null
+      case 'exhausted':
+        return {
+          state: 'exhausted',
+          key: 'auto.statusExhausted',
+          params: { attempts, max },
+          tone: 'warn',
+        }
+      case 'stopped':
+        return { state: 'stopped', key: 'auto.statusStopped', params: { attempts }, tone: 'muted' }
+      default:
+        return null
+    }
+  }
+
+  /**
    * The two destinations the compose dialog offers.
    *
    * "This conversation" is always available. "New conversation" exists only when
@@ -552,6 +615,8 @@ export function createClientPlugin(require) {
       failed: status === 'failed',
       sending: status === 'sending',
       sent: status === 'sent' || status === 'cancelled',
+      autoInfo: autoContinueView(record),
+      autoContinue: record?.autoContinue ?? null,
       error: typeof record?.error === 'string' ? record.error : undefined,
       destination: destinationOf(record, index),
     }
@@ -562,6 +627,7 @@ export function createClientPlugin(require) {
     if (group === null || group === undefined) return { kind: 'text', text: '' }
     // Settled rows are accepted by DSH's queue, not confirmed sent; see settledLabelKey.
     if (group.kind === 'sent') return { kind: 'key', key: 'panel.accepted' }
+    if (group.kind === 'autoContinue') return { kind: 'key', key: 'panel.autoContinueGroup' }
     if (group.kind === 'today') return { kind: 'key', key: 'panel.today' }
     if (group.kind === 'tomorrow') return { kind: 'key', key: 'panel.tomorrow' }
     const dueMs = group.rows !== undefined && group.rows.length > 0 ? Date.parse(group.rows[0].dueAt) : Number.NaN
@@ -627,6 +693,12 @@ export function createClientPlugin(require) {
       changes.target = draft.target
       count += 1
     }
+    const nextAuto = Number.isInteger(draft?.autoMax) ? draft.autoMax : null
+    const currentAuto = Number.isInteger(record?.autoContinue?.max) ? record.autoContinue.max : null
+    if (nextAuto !== currentAuto) {
+      changes.autoContinue = nextAuto
+      count += 1
+    }
     const removed = Array.isArray(draft?.removeIds) ? [...new Set(draft.removeIds)] : []
     if (removed.length > 0) {
       changes.removeAttachmentIds = removed
@@ -659,6 +731,7 @@ export function createClientPlugin(require) {
       dueAt: typeof record?.dueAt === 'string' ? record.dueAt : '',
       selection: selectionOf(Number.isFinite(dueMs) ? dueMs : Date.now() + 60 * 60_000, zone),
       target: record?.target ?? null,
+      autoMax: Number.isInteger(record?.autoContinue?.max) ? record.autoContinue.max : null,
       removeIds: [],
       addedImages: [],
       addedFiles: [],
@@ -672,6 +745,7 @@ export function createClientPlugin(require) {
       dueAt: resolved.ok === true ? resolved.iso : draft.dueAt,
       text: draft.text,
       target: draft.target,
+      autoMax: draft.autoMax,
       removeIds: draft.removeIds,
       addedImages: draft.addedImages,
       addedFiles: draft.addedFiles,
@@ -1109,6 +1183,64 @@ export function createClientPlugin(require) {
       h('path', { d: 'M8 11.4h.01' }))
   }
 
+  // ---------------------------------------------------------------- auto-continue
+
+  /** Compact pill describing an automatic-continuation guard. */
+  function AutoContinueTag(props) {
+    const { t, info } = props
+    if (info === null || info === undefined) return null
+    return h('span', {
+      className: 'dsm-auto-tag dsm-auto-tag-' + info.tone,
+      title: core.CONTINUE_PROMPT,
+    }, t(info.key, info.params))
+  }
+
+  /** Localized label for one automatic-continuation budget. */
+  function autoCountLabel(t, count) {
+    return count === 1 ? t('auto.once') : t('auto.times', { count })
+  }
+
+  /**
+   * The checkbox and, once checked, its budget selector and prompt preview.
+   *
+   * Shared by the Schedule dialog and the pending-record editor so both seats
+   * look and behave identically. Off is null; on is the chosen budget.
+   */
+  function AutoContinueControl(props) {
+    const { t, value, onChange, disabled = false, unavailable = false } = props
+    const checked = Number.isInteger(value)
+    const locked = disabled || unavailable
+    return h('div', { className: 'dsm-repeat dsm-auto-control' },
+      h('label', {
+        className: `dsm-check${unavailable ? ' dsm-check-off' : ''}`,
+        title: unavailable ? t('dialog.autoContinueRepeat') : t('dialog.autoContinueHint'),
+      },
+        h('input', {
+          type: 'checkbox',
+          checked,
+          disabled: locked,
+          onChange: (event) => onChange(event.target.checked ? 1 : null),
+        }),
+        h('span', null, t('dialog.autoContinue'))),
+      checked
+        ? h('div', { className: 'dsm-repeat-body' },
+          h('select', {
+            className: 'dsm-select',
+            value: String(value),
+            disabled,
+            'aria-label': t('dialog.autoContinueMax'),
+            title: t('dialog.autoContinueMax'),
+            onChange: (event) => onChange(Number(event.target.value)),
+          }, core.AUTO_CONTINUE_CHOICES.map(count => h('option', {
+            key: count,
+            value: String(count),
+          }, autoCountLabel(t, count)))),
+          h('p', { className: 'dsm-hint' }, t('dialog.autoContinueDetail')),
+          h('p', { className: 'dsm-auto-prompt' }, t('dialog.autoContinuePrompt', { prompt: core.CONTINUE_PROMPT })))
+        : h('p', { className: 'dsm-hint' },
+          unavailable ? t('dialog.autoContinueRepeat') : t('dialog.autoContinueHint')))
+  }
+
   // ---------------------------------------------------------------- dialog
 
   /**
@@ -1127,6 +1259,7 @@ export function createClientPlugin(require) {
 
     const [selection, setSelection] = useState(() => initial ?? defaultSelection(zone))
     const [repeat, setRepeat] = useState(null)
+    const [autoMax, setAutoMax] = useState(null)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState(null)
     // null until the user picks: the dialog follows the destination default, which
@@ -1209,7 +1342,13 @@ export function createClientPlugin(require) {
       setBusy(true)
       setError(null)
       try {
-        await onSubmit({ selection, repeat, instantMs: resolved.instantMs, target: chosenTarget })
+        await onSubmit({
+          selection,
+          repeat,
+          autoMax: repeat === null ? autoMax : null,
+          instantMs: resolved.instantMs,
+          target: chosenTarget,
+        })
       } catch (failure) {
         setError(failure)
         setBusy(false)
@@ -1354,7 +1493,11 @@ export function createClientPlugin(require) {
               type: 'checkbox',
               checked: repeat !== null,
               disabled: busy || repeatLocked,
-              onChange: (event) => setRepeat(event.target.checked ? 'daily' : null),
+              onChange: (event) => {
+                const checked = event.target.checked
+                setRepeat(checked ? 'daily' : null)
+                if (checked) setAutoMax(null)
+              },
             }),
             h('span', null, t('dialog.repeat'))),
           repeat === null
@@ -1372,6 +1515,16 @@ export function createClientPlugin(require) {
               repeat === 'monthly' && core.skipsShortMonths(dayOfMonth)
                 ? h('p', { className: 'dsm-hint dsm-hint-warn' }, t('dialog.repeatShortMonths'))
                 : null))
+        : null,
+
+      mode === 'create'
+        ? h(AutoContinueControl, {
+          t,
+          value: autoMax,
+          disabled: busy,
+          unavailable: repeat !== null,
+          onChange: setAutoMax,
+        })
         : null,
 
       error !== null
@@ -1490,6 +1643,7 @@ export function createClientPlugin(require) {
       images,
       fileReceipts,
       repeat: plan.repeat,
+      ...(Number.isInteger(plan.autoMax) ? { autoContinue: plan.autoMax } : {}),
     })
 
     const locale = currentLocale()
@@ -1791,7 +1945,17 @@ export function createClientPlugin(require) {
             onCancelDismiss: () => setConfirmId(null),
             onCancel: () => act(item.id, 'cancel', {}),
           })),
-          sent.map(item => h(DockRow, { key: item.id, t, locale, zone, item, busy: false, confirming: false })))
+          sent.map(item => h(DockRow, {
+            key: item.id,
+            t,
+            locale,
+            zone,
+            item,
+            busy: busyId === item.id,
+            confirming: false,
+            onContinueMore: () => act(item.id, 'continue-more', {}),
+            onStopAuto: () => act(item.id, 'auto-stop', {}),
+          })))
         : null,
 
       failure !== null
@@ -1828,17 +1992,36 @@ export function createClientPlugin(require) {
 
   /** One scheduled-message row with its actions. */
   function DockRow(props) {
-    const { t, locale, zone, item, busy, confirming, onSendNow, onRetry, onAskCancel, onCancel, onCancelDismiss, onChangeTime } = props
+    const {
+      t, locale, zone, item, busy, confirming, onSendNow, onRetry, onAskCancel, onCancel, onCancelDismiss,
+      onChangeTime, onContinueMore, onStopAuto,
+    } = props
     const dueMs = Date.parse(item.dueAt)
     const time = Number.isFinite(dueMs) ? core.describeDue(dueMs, locale, zone) : item.dueAt
     const preview = firstLine(item.text, 1) || t('dock.noText')
     const meta = attachmentSummary(t, item.imageCount, item.fileCount)
+    const auto = autoContinueView(item)
+    const attention = auto?.state === 'exhausted'
+    const liveAuto = auto?.tone === 'active'
 
     if (item.status === 'sent') {
       // Accepted, not sent: the plugin watched DSH take the prompt, never the turn.
-      return h('li', { className: 'dsm-dock-row dsm-dock-row-sent' },
+      return h('li', {
+        className: 'dsm-dock-row dsm-dock-row-sent'
+          + (attention ? ' dsm-dock-row-attention' : '')
+          + (liveAuto ? ' dsm-dock-row-auto' : ''),
+      },
         h('span', { className: 'dsm-dock-text' }, preview),
-        h('span', { className: 'dsm-dock-time' }, t(settledLabelKey(item), { time })))
+        h('span', { className: 'dsm-dock-time' }, t(settledLabelKey(item), { time })),
+        auto === null ? null : h(AutoContinueTag, { t, info: auto }),
+        attention
+          ? h('div', { className: 'dsm-dock-actions' },
+            h('button', { type: 'button', className: 'dsm-link dsm-auto-action', disabled: busy, onClick: onContinueMore }, t('dock.continueMore')),
+            h('button', { type: 'button', className: 'dsm-link', disabled: busy, onClick: onStopAuto }, t('dock.turnOffAuto')))
+          : liveAuto
+            ? h('div', { className: 'dsm-dock-actions' },
+              h('button', { type: 'button', className: 'dsm-link', disabled: busy, onClick: onStopAuto }, t('dock.turnOffAuto')))
+            : null)
     }
 
     if (item.status === 'failed') {
@@ -1859,6 +2042,7 @@ export function createClientPlugin(require) {
       h('span', { className: 'dsm-dock-text' }, preview),
       h('span', { className: 'dsm-dock-time' }, item.status === 'sending' ? t('dock.sending') : time),
       meta.length > 0 ? h('span', { className: 'dsm-dock-meta' }, meta) : null,
+      auto === null ? null : h(AutoContinueTag, { t, info: auto }),
       h('div', { className: 'dsm-dock-actions' },
         h('button', { type: 'button', className: 'dsm-link', disabled: busy, onClick: onSendNow }, t('dock.sendNow')),
         h('button', { type: 'button', className: 'dsm-link', disabled: busy, onClick: onChangeTime }, t('dock.changeTime')),
@@ -1873,10 +2057,42 @@ export function createClientPlugin(require) {
 
   /** One card in the tab: time, two-line preview, destination, hover actions. */
   function RecordCard(props) {
-    const { t, model, confirming, busy, onOpen, onSendNow, onRetry, onEdit, onAskDelete, onDelete, onDeleteDismiss } = props
+    const {
+      t, model, confirming, busy, onOpen, onSendNow, onRetry, onEdit, onAskDelete, onDelete, onDeleteDismiss,
+      onContinueMore, onStopAuto,
+    } = props
     const record = model.record
     const sent = model.sent
-    const cardClass = 'dsm-card' + (model.failed ? ' dsm-card-failed' : '') + (sent ? ' dsm-card-sent' : '')
+    const auto = model.autoInfo
+    const attention = auto?.state === 'exhausted'
+    const liveAuto = auto?.tone === 'active'
+    const cardClass = 'dsm-card'
+      + (model.failed ? ' dsm-card-failed' : '')
+      + (sent ? ' dsm-card-sent' : '')
+      + (attention ? ' dsm-card-attention' : liveAuto ? ' dsm-card-auto' : '')
+    const autoActions = []
+    if (attention) {
+      autoActions.push(h('button', {
+        key: 'continue-more',
+        type: 'button',
+        className: 'dsm-action dsm-auto-action',
+        disabled: busy,
+        title: t('panel.continueMore'),
+        'aria-label': t('panel.continueMore'),
+        onClick: () => onContinueMore(record),
+      }, h(RetryGlyph), h('span', { className: 'dsm-action-text' }, t('panel.continueMore'))))
+    }
+    if (liveAuto || attention) {
+      autoActions.push(h('button', {
+        key: 'auto-stop',
+        type: 'button',
+        className: 'dsm-action dsm-auto-off',
+        disabled: busy,
+        title: t('panel.turnOffAuto'),
+        'aria-label': t('panel.turnOffAuto'),
+        onClick: () => onStopAuto(record),
+      }, h(CloseIcon), h('span', { className: 'dsm-action-text' }, t('panel.turnOffAuto'))))
+    }
     const open = (element) => {
       if (sent) return
       if (typeof onOpen === 'function') onOpen(record, element)
@@ -1903,15 +2119,19 @@ export function createClientPlugin(require) {
           model.attachments > 0
             ? h('span', { className: 'dsm-card-attach' }, h(PaperclipGlyph), h('span', null, attachmentSummary(t, model.images, model.files)))
             : null,
+          auto === null || auto === undefined ? null : h(AutoContinueTag, { t, info: auto }),
           model.late ? h('span', { className: 'dsm-card-late' }, t('panel.acceptedLate')) : null,
           model.cancelled ? h('span', { className: 'dsm-card-late' }, t('panel.cancelled')) : null,
-          model.sending ? h('span', null, t('dock.sending')) : null)),
-      sent ? null : h('div', {
+          model.sending ? h('span', null, t('dock.sending')) : null),
+        attention && typeof model.autoContinue?.detail === 'string' && model.autoContinue.detail.length > 0
+          ? h('p', { className: 'dsm-card-auto-reason' }, model.autoContinue.detail)
+          : null),
+      sent && autoActions.length === 0 ? null : h('div', {
         className: 'dsm-card-actions',
         onClick: (event) => event.stopPropagation(),
         onKeyDown: (event) => event.stopPropagation(),
       },
-        confirming
+        sent ? autoActions : confirming
           ? h(React.Fragment, null,
             h('span', { className: 'dsm-action dsm-action-question' }, t('panel.deleteConfirm')),
             h('button', { type: 'button', className: 'dsm-action dsm-action-danger', disabled: busy, onClick: () => onDelete(record) }, t('panel.deleteYes')),
@@ -2086,6 +2306,8 @@ export function createClientPlugin(require) {
       onAskDelete: (record) => setConfirmId(record.id),
       onDelete: (record) => act(record, 'cancel', 'panel.noticeDeleted'),
       onDeleteDismiss: () => setConfirmId(null),
+      onContinueMore: (record) => act(record, 'continue-more', 'panel.noticeContinueMore'),
+      onStopAuto: (record) => act(record, 'auto-stop', 'panel.noticeAutoStopped'),
     })
 
     const renderGroup = (group) => {
@@ -2101,7 +2323,10 @@ export function createClientPlugin(require) {
             h('span', null, t('panel.accepted') + ' (' + String(group.rows.length) + ')')),
           sentOpen ? h('div', { className: 'dsm-cards' }, group.rows.map(renderCard)) : null)
       }
-      return h('section', { key: String(group.date ?? group.heading.text), className: 'dsm-group' },
+      return h('section', {
+        key: group.kind === 'autoContinue' ? 'autoContinue' : String(group.date ?? group.heading.text),
+        className: 'dsm-group',
+      },
         h('h2', { className: 'dsm-group-head' }, headingText(t, group.heading)),
         h('div', { className: 'dsm-cards' }, group.rows.map(renderCard)))
     }
@@ -2826,6 +3051,14 @@ export function createClientPlugin(require) {
                   onChange: (event) => update({ text: event.target.value }),
                 })),
               h('section', { className: 'dsm-editor-section' },
+                h('h3', { className: 'dsm-editor-label' }, t('editor.autoContinue')),
+                h(AutoContinueControl, {
+                  t,
+                  value: draft.autoMax,
+                  disabled: busy,
+                  onChange: (value) => update({ autoMax: value }),
+                })),
+              h('section', { className: 'dsm-editor-section' },
                 h('h3', { className: 'dsm-editor-label' }, t('editor.attachments')),
                 chipCount > 0
                   ? h('div', { className: 'dsm-attach-list' },
@@ -3041,6 +3274,22 @@ export function createClientPlugin(require) {
 .dsm-peak{color:#FDBA74;background:rgba(249,115,22,.16);border-color:rgba(253,186,116,.34)}
 }
 .dsm-repeat{display:flex;flex-direction:column;gap:8px;padding-top:4px;border-top:1px solid var(--dsw-alias-border-l1,#f0f0f1)}
+.dsm-auto-control{font-weight:400}
+.dsm-editor-section .dsm-auto-control{border-top:none;padding-top:0}
+.dsm-auto-prompt{margin:0;padding:7px 9px;border-radius:8px;font-size:11.5px;line-height:1.5;
+  color:var(--dsw-alias-label-secondary,#52525b);background:var(--dsw-alias-bg-layer-1,#fafafa);
+  border:1px dashed var(--dsw-alias-border-l1,#e4e4e7);white-space:pre-wrap;overflow-wrap:anywhere}
+.dsm-auto-tag{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:600;
+  line-height:1.55;white-space:nowrap;color:var(--dsw-alias-label-secondary,#52525b);
+  background:var(--dsw-alias-bg-layer-2,#f4f4f5);border:1px solid var(--dsw-alias-border-l1,#e4e4e7)}
+.dsm-auto-tag-active{color:var(--dsw-alias-brand-primary,#2563eb);background:rgba(37,99,235,.08);border-color:rgba(37,99,235,.26)}
+.dsm-auto-tag-warn{color:var(--dsw-alias-state-warn-primary,#b45309);background:rgba(245,158,11,.10);border-color:rgba(245,158,11,.32)}
+.dsm-auto-tag-done{color:#15803d;background:rgba(22,163,74,.08);border-color:rgba(22,163,74,.26)}
+@media (prefers-color-scheme:dark){
+  .dsm-auto-tag-active{color:#93C5FD;border-color:rgba(147,197,253,.32)}
+  .dsm-auto-tag-warn{color:#FCD34D;border-color:rgba(252,211,77,.34)}
+  .dsm-auto-tag-done{color:#86EFAC;border-color:rgba(134,239,172,.32)}
+}
 .dsm-check{display:inline-flex;align-items:center;gap:8px;font-size:13px;font-weight:600;cursor:pointer;min-height:32px}
 .dsm-check-off{opacity:.55;cursor:not-allowed}
 .dsm-repeat-body{display:flex;flex-direction:column;gap:6px}
@@ -3066,6 +3315,8 @@ export function createClientPlugin(require) {
   background:var(--dsw-alias-bg-layer-1,#fafafa);border:1px solid var(--dsw-alias-border-l1,#f0f0f1)}
 .dsm-dock-row-failed{border-color:var(--dsw-alias-state-error-primary,#dc2626)}
 .dsm-dock-row-sent{opacity:.6}
+.dsm-dock-row-sent.dsm-dock-row-auto{opacity:1;border-color:rgba(37,99,235,.26)}
+.dsm-dock-row-sent.dsm-dock-row-attention{opacity:1;border-color:var(--dsw-alias-state-warn-primary,#b45309);background:var(--dsw-alias-bg-layer-1,#fafafa)}
 .dsm-dock-text{flex:1 1 120px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   color:var(--dsw-alias-label-primary,#18181b)}
 .dsm-dock-time{font-variant-numeric:tabular-nums;color:var(--dsw-alias-label-secondary,#71717a);font-size:11px}
@@ -3154,6 +3405,15 @@ export function createClientPlugin(require) {
 .dsm-card-failed{border-left:3px solid var(--dsw-alias-state-error-primary,#dc2626);padding-left:12px}
 .dsm-card-sent{opacity:.62;cursor:default;background:transparent;border-color:var(--dsw-alias-border-l1,#f0f0f1)}
 .dsm-card-sent:hover{background:transparent}
+.dsm-card-sent.dsm-card-auto{opacity:1;border-color:rgba(37,99,235,.26);background:var(--dsw-alias-bg-layer-1,#fafafa)}
+.dsm-card-sent.dsm-card-attention,.dsm-card-sent.dsm-card-attention:hover{opacity:1;background:var(--dsw-alias-bg-layer-1,#fafafa);
+  border-color:var(--dsw-alias-border-l1,#e4e4e7);border-left:3px solid var(--dsw-alias-state-warn-primary,#b45309);padding-left:12px}
+.dsm-card-attention .dsm-card-actions{opacity:1}
+.dsm-card-attention .dsm-action-text{display:inline}
+.dsm-card-auto-reason{margin:0;font-size:11.5px;line-height:1.4;color:var(--dsw-alias-state-warn-primary,#b45309);overflow-wrap:anywhere}
+.dsm-card-attention .dsm-auto-action{font-weight:600;color:${ORANGE_HOVER};background:rgba(249,115,22,.12)}
+.dsm-card-attention .dsm-auto-action:hover:not([disabled]){background:rgba(249,115,22,.20);color:${ORANGE_HOVER}}
+.dsm-auto-off{color:var(--dsw-alias-label-secondary,#52525b)}
 .dsm-card-time{flex:none;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;padding-top:1px;
   color:var(--dsw-alias-label-primary,#18181b);white-space:nowrap}
 .dsm-card-body{display:flex;flex-direction:column;gap:3px;min-width:0;flex:1 1 auto}
@@ -3411,7 +3671,12 @@ export function createClientPlugin(require) {
       // finished count a live /list-all answer would have left behind. Test-only.
       allState,
       EditorSheet,
+      ScheduleDialog,
       ConfirmDialog,
+      AutoContinueControl,
+      AutoContinueTag,
+      RecordCard,
+      DockRow,
       openPanel,
       openTasksPanel,
       panelIcon,
@@ -3419,6 +3684,8 @@ export function createClientPlugin(require) {
       formatBytes,
       clockOf,
       cardModel,
+      autoContinueView,
+      autoCountLabel,
       groupHeading,
       headingText,
       buildGroups,

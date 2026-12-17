@@ -13,6 +13,9 @@ message to another conversation (or to a new one), send it now, delete it, or re
 delivery. Normal sending is untouched: Enter, Shift+Enter, Ctrl/Cmd+Enter and the Send button keep
 exactly their current meaning.
 
+An optional **Auto-continue if AI disconnects** tick box can also guard a one-off scheduled
+message: if its turn ends on a lost connection, the Host sends a bounded continuation prompt.
+
 ![The Schedule message dialog: message preview, quick picks, date and 12-hour time, the "Sends …" summary and the Repeat row](docs/preview.png)
 
 ## What you get
@@ -27,6 +30,7 @@ exactly their current meaning.
 | **Strip** | Above the composer: `2 scheduled · next Fri, 14 Nov, 9:00 am`, expandable to rows with **Send now**, **Change time**, **Cancel**, **Retry**, and a **View all** link to the tab. |
 | **Status** | A settled record reads **Accepted**. DSH reports when it queues a prompt, not when the turn that carries it starts or finishes, so nothing claims the message was sent. Two messages to one conversation close together say so inline. |
 | **Repeat** | Creates a task in DSH's own Automation service and opens its task page. Blocked when the draft has images or files. |
+| **Auto-continue if AI disconnects** | Optional per-message guard in the Schedule dialog and pending editor. Off by default; once ticked, choose **Once** (default), **2 times**, **3 times** or **5 times**. Only a scheduled turn that ends with a transport failure, timeout, closed stream or server outage triggers it. Unavailable with Repeat. |
 | **Peak-price hint** | When the chosen time lands in DeepSeek's peak window and the session runs a DeepSeek model, the dialog adds one orange line naming the window in your own time zone. Weekends and off-peak hours are half price. |
 | **Phone** | Bottom sheet under 640 px, 44 px targets, 16 px inputs (no zoom-on-focus), safe-area padding. |
 | **Theme** | Host tokens for every surface and text colour; the accent orange is the only literal colour. English and Chinese dictionaries ship complete. |
@@ -141,12 +145,62 @@ was copied to `.backup/` in this repository if you want a copy of the old file.
 Tick **Repeat** instead to create an Automation task: daily, weekdays, weekly on the chosen weekday,
 or monthly on the chosen day. Monthly rules on the 29th–31st skip months that are too short.
 
+## Auto-continue if AI disconnects
+
+Tick **Auto-continue if AI disconnects** while composing a one-off scheduled message, or in the
+editor of a pending one. The default is **Once**; the selector can raise the budget to 2, 3 or 5
+automatic continuations. The tick box is off on every new message, the budget is per record, and
+Repeat is refused because the Automation service delivers repeating tasks itself.
+
+The continuation prompt is fixed product copy, sent verbatim and not translated:
+
+> Continue from where you left off. Review what you have already completed, identify what remains unfinished, and resume the task without repeating completed work. Make sure nothing is missed.
+
+What triggers it, and what does not:
+
+- DSH retries transient model-request failures first. The plugin only sees a failure that ended the
+  turn. In this build those are the provider-neutral codes `TRANSPORT`, `TIMEOUT`, `STREAM_CLOSED`
+  and `SERVER`.
+- `AUTH`, missing credentials, quota, rate limit, invalid requests, context overflow, a user pressing
+  Stop, cancellation or a tool error never trigger it.
+- A browser tab losing its connection does **not** trigger it: the Host agent keeps working and DSH
+  reconnects the browser. Detection is Host-side from DSH's own `agent/inbox/claimed` and
+  `session/event` turn endings, not from `navigator.onLine`.
+- After a qualifying failure the Host waits 15 s before the first continuation, then 45 s, 2 min,
+  5 min and 10 min for later attempts. Each automatic try is a new model turn with the full retained
+  history and may be billed. The original scheduled message does not count against the budget.
+- A successful turn marks the guard done. A newer message from the user, pressing Stop, removing the
+  queued prompt, clearing/editing the message or turning the guard off stops it. At the budget it
+  becomes **needs attention** instead of looping.
+
+In the Scheduled tab, delivered records with an unresolved guard stay in their own **Auto-continue**
+group, even after the usual 24-hour Accepted window. They are not removed by **Clear history** or
+age pruning. The card and composer strip show the state (`Auto-continue 1/2 scheduled`,
+`Auto-continue 1/2 accepted`, `Auto-continue used 1/1 · needs attention`, and so on). An exhausted
+guard offers **Continue once more**, which raises that record's budget by one (up to 10) and queues
+the extra attempt immediately, plus **Turn off auto-continue** to dismiss it. An active guard can
+also be turned off. Stopping the guard never cancels a model turn that is already running in the
+conversation; use the conversation's own Stop for that.
+
+Restart limits: a `waiting` guard keeps its retry instant and resumes through the Host timer after
+the plugin reopens. A guard whose scheduled prompt was already accepted and was still `armed` or
+`sending` when the Host stopped cannot be re-attached to its old turn; it is parked as stopped with
+an "interrupted by a host restart" reason rather than risking a duplicate reply. DSH's optional
+Session auto-resume bundle is the right tool for turns interrupted by quitting the app.
+
 ## What it does not do
 
 - **No repeating messages with attachments.** The Automation service delivers text only, so the UI
   and the Host validator both refuse that combination. Repeating tasks are edited in Automation tasks,
   never in the Scheduled tab.
-- **No auto-retry.** A failed delivery is reported with its reason; **Retry** is a user action.
+- **No auto-retry of a failed scheduled-message delivery.** That is reported with its reason and
+  **Retry** is a user action. Auto-continue is different: it guards the model turn after a message
+  was accepted, for the connection failures listed above.
+- **No auto-continue for repeating tasks.** They belong to Automation and are listed read-only.
+- **No guarantee that a continuation recovers.** Partial output from a failed attempt is not part of
+  the model's durable history; the new turn relies on the continuation prompt and completed tool
+  results. A silent stall may take DeepSeek's default five-minute stream-idle timeout to become a
+  `TIMEOUT`. Automatic tries stop at the chosen budget and wait for the user.
 - **No polling.** The strip and the tab refresh on mount, after an action, on window focus, on
   becoming visible, and once shortly after the next due time.
 - **No invented conversation names.** DSH's session list does not carry a title, so a destination
@@ -164,7 +218,8 @@ or monthly on the chosen day. Monthly rules on the 29th–31st skip months that 
 ## Layout
 
 ```
-index.js              Host half: durable store, fourteen /api routes, timer, delivery
+index.js              Host half: durable store, sixteen /api routes, timer, delivery,
+                      auto-continue guards and turn watchers
 client.js             browser bundle (generated — see scripts/build-client.mjs)
 client.src.js         browser half source: composer button, dialog, strip, Scheduled tab, editor
 lib/core.js           dependency-free shared logic: 12-hour clock, zone resolution, validation,
@@ -188,8 +243,14 @@ npm run check     # static gates
 
 ## Status
 
-`0.5.2`. 65 core tests, 29 client tests, one Host wrapper running 329 assertions, the static gates
-and the standalone Host smoke test (329 assertions) all pass.
+`0.6.0`. 69 core tests, 33 client tests, one Host smoke scenario with 405 assertions, the static
+gates and bundle freshness all pass. The 0.6.0 changes add automatic continuation; they have been
+verified by those hermetic tests and against the installed DSH 0.3.0-rc.3 source API, not yet by a
+hands-on click-through in the running desktop app.
+
+0.6.0 adds the optional bounded **Auto-continue if AI disconnects** guard described above. Records
+written by older versions still open; the new `autoContinue` field is optional. The Host now owns
+16 routes (`continue-more` and `auto-stop` are new).
 
 0.5.2 is a compatibility release: **verified on DSH `0.3.0-rc.1`**, with no code changes. The full
 suite and the static gates pass, the Schedule button renders in the running Desktop GUI, and a

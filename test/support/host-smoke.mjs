@@ -16,6 +16,7 @@
 import assert from 'node:assert/strict'
 import { register } from 'node:module'
 import { pathToFileURL } from 'node:url'
+import * as localeCore from '../../lib/core.js'
 import { createStorageDomainStub } from './storage-domain-stub.mjs'
 
 const PREFIX = '/api/dsh-scheduled-message'
@@ -35,6 +36,8 @@ const ROUTES = [
   [PREFIX + '/reschedule', 'POST', 'buffered'],
   [PREFIX + '/send-now', 'POST', 'buffered'],
   [PREFIX + '/retry', 'POST', 'buffered'],
+  [PREFIX + '/continue-more', 'POST', 'buffered'],
+  [PREFIX + '/auto-stop', 'POST', 'buffered'],
 ]
 
 let assertions = 0
@@ -110,6 +113,7 @@ function createHost(options = {}) {
   const staged = new Map()
   const imageBytes = new Map()
   const fileBytes = new Map()
+  const listeners = new Map()
   const workspaces = options.workspaces ?? WORKSPACES
   const archived = options.archived ?? ARCHIVED
   const state = {
@@ -289,6 +293,15 @@ function createHost(options = {}) {
 
   const ctx = {
     ...base,
+    on(name, listener) {
+      let group = listeners.get(name)
+      if (group === undefined) {
+        group = new Set()
+        listeners.set(name, group)
+      }
+      group.add(listener)
+      return () => group.delete(listener)
+    },
     effect(factory) {
       return factory()
     },
@@ -311,6 +324,14 @@ function createHost(options = {}) {
 
   return {
     ctx,
+    /**
+     * Emit one Host event to the plugin exactly as Cordis would call listeners.
+     * @param name - event name.
+     * @param args - positional event arguments.
+     */
+    emit(name, ...args) {
+      for (const listener of [...(listeners.get(name) ?? [])]) listener(...args)
+    },
     state,
     routes,
     prompts,
@@ -426,6 +447,7 @@ async function schedule(host, overrides = {}) {
       ...(overrides.images === undefined ? {} : { images: overrides.images }),
       ...(overrides.fileReceipts === undefined ? {} : { fileReceipts: overrides.fileReceipts }),
       ...(overrides.repeat === undefined ? {} : { repeat: overrides.repeat }),
+      ...(overrides.autoContinue === undefined ? {} : { autoContinue: overrides.autoContinue }),
     },
   })
   if (created.ok !== true) return { created }
@@ -469,7 +491,7 @@ export async function runHostSmoke() {
   apply(host.ctx)
 
   // 1. Routes.
-  equal([...host.routes.keys()].sort(), ROUTES.map(([path]) => path).sort(), 'the Host owns exactly fourteen routes')
+  equal([...host.routes.keys()].sort(), ROUTES.map(([path]) => path).sort(), 'the Host owns exactly sixteen routes')
   for (const [path, method, mode] of ROUTES) {
     const route = routeOf(host.routes, path)
     ok(route.methods.includes(method), path + ' accepts ' + method)
@@ -1443,6 +1465,274 @@ export async function runHostSmoke() {
   equal(checkTable.get(clCancelMe.id), undefined, 'the cancelled row is gone from the store')
   equal(checkTable.get(clPending.id).status, 'pending', 'the pending row is untouched')
   ok(!(await listAllIn('?scope=all')).items.some(row => row.id === clCancelMe.id), 'it left the list too')
+
+  // 34. Auto-continue: off by default, opt-in, bounded, and event-driven.
+  const autoHost = createHost()
+  apply(autoHost.ctx)
+  await until(() => autoHost.storageDomain.opened.length > 0, 'the auto-continue Host domain to open')
+  const autoTable = tableOf(autoHost)
+  const autoRoute = (path) => routeOf(autoHost.routes, PREFIX + path)
+  const autoSession = 'session-a'
+  const claim = (requestId, turn, kind = 'user') => {
+    autoHost.emit('agent/inbox/claimed', {
+      agent: { id: autoSession, session: { id: autoSession } },
+      message: { source: { kind, rpcId: requestId } },
+      turn,
+    })
+  }
+  const endTurn = (turn, reason) => {
+    autoHost.emit('session/event', { id: autoSession }, { type: 'turn/end', data: { turn, reason } })
+  }
+  const setAutoWaitingDue = async (id) => {
+    const current = stored(autoHost, id)
+    await autoTable.put(id, {
+      ...current,
+      autoContinue: { ...current.autoContinue, nextAttemptAt: new Date(Date.now() - 1000).toISOString() },
+    })
+  }
+
+  // The default is off; invalid budgets and Repeat + auto-continue are refused.
+  const plainRecord = await schedule(autoHost, { text: 'no guard' })
+  equal('autoContinue' in stored(autoHost, plainRecord.id), false, 'a normal scheduled message stores no guard')
+  const badBudget = await schedule(autoHost, { text: 'bad guard', autoContinue: 4 })
+  equal(badBudget.created.error?.code, 'invalid-auto-continue', 'a budget outside the offered choices is refused')
+  const guardedRepeat = await schedule(autoHost, { text: 'repeat guard', autoContinue: 1, repeat: 'daily' })
+  equal(guardedRepeat.created.error?.code, 'auto-continue-with-repeat', 'Repeat refuses auto-continue')
+  await body(autoRoute('/cancel'), { body: { id: plainRecord.id } })
+
+  // A healthy guarded turn simply completes; no continuation is sent.
+  const healthy = await schedule(autoHost, { text: 'healthy guarded work', autoContinue: 2, duePast: true })
+  equal(healthy.created.value.message.autoContinue, { max: 2, attempts: 0, state: 'armed' },
+    'the create answer carries the default-once-capable guard, armed with the chosen budget')
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, healthy.id).status === 'sent', 'the guarded original prompt to be accepted')
+  equal(stored(autoHost, healthy.id).autoContinue.state, 'armed', 'acceptance alone leaves the guard armed')
+  const healthyOriginal = autoHost.prompts.at(-1)
+  claim(healthyOriginal.requestId, 1)
+  endTurn(1, { kind: 'completed' })
+  await until(() => stored(autoHost, healthy.id).autoContinue.state === 'done', 'the healthy turn to settle the guard')
+  equal(stored(autoHost, healthy.id).autoContinue.attempts, 0, 'a healthy turn sends no automatic continuation')
+  equal(autoHost.prompts.length, 1, 'only the original prompt was issued')
+
+  // The editor can change or clear the guard while the delivery is still pending.
+  const editableAuto = await schedule(autoHost, { text: 'edit guard', autoContinue: 1 })
+  const autoBeforeEdit = stored(autoHost, editableAuto.id)
+  const autoEdited = await body(autoRoute('/update'), {
+    body: { id: editableAuto.id, expectedUpdatedAt: autoBeforeEdit.updatedAt, autoContinue: 3 },
+  })
+  equal(autoEdited.value.message.autoContinue, { max: 3, attempts: 0, state: 'armed' }, 'the budget is editable')
+  const badUpdateAuto = await body(autoRoute('/update'), {
+    body: { id: editableAuto.id, expectedUpdatedAt: autoEdited.value.message.updatedAt, autoContinue: 4 },
+  })
+  equal(badUpdateAuto.error?.code, 'invalid-auto-continue', 'an update refuses a budget outside the choices')
+  const autoCleared = await body(autoRoute('/update'), {
+    body: { id: editableAuto.id, expectedUpdatedAt: autoEdited.value.message.updatedAt, autoContinue: null },
+  })
+  equal('autoContinue' in autoCleared.value.message, false, 'clearing Auto-continue removes the guard')
+  await body(autoRoute('/cancel'), { body: { id: editableAuto.id } })
+
+  // One transport failure: wait, then send the exact continuation prompt once.
+  const once = await schedule(autoHost, { text: 'once task', autoContinue: 1, duePast: true })
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, once.id).status === 'sent', 'the once task original to be accepted')
+  const originalRequest = autoHost.prompts.at(-1).requestId
+  const promptsAfterOriginal = autoHost.prompts.length
+  claim(originalRequest, 2)
+  endTurn(2, { kind: 'error', error: { code: 'TRANSPORT', message: 'socket closed' } })
+  await until(() => stored(autoHost, once.id).autoContinue.state === 'waiting', 'the guard to wait after a transport failure')
+  const waiting = stored(autoHost, once.id).autoContinue
+  equal(waiting.attempts, 0, 'waiting for the first continuation has not spent an attempt yet')
+  equal(waiting.max, 1, 'the chosen budget is kept')
+  equal(waiting.failureCode, 'TRANSPORT', 'the provider-neutral failure code is kept')
+  ok(waiting.detail.includes('socket closed'), 'a short diagnostic is kept')
+  ok(Date.parse(waiting.nextAttemptAt) > Date.now() + 1000, 'the first continuation waits instead of firing immediately')
+  ok(autoHost.state.timer !== null && autoHost.state.timer.delay > 0 && autoHost.state.timer.delay <= 15_000,
+    'the single Host timer is armed for the continuation instant')
+  equal(autoHost.prompts.length, promptsAfterOriginal, 'no continuation prompt was sent before the wait elapsed')
+
+  // An unresolved guard cannot be aged off or cleared as finished history.
+  await autoTable.put(once.id, { ...stored(autoHost, once.id), sentAt: new Date(Date.now() - 25 * 3_600_000).toISOString() })
+  const guardedList = await body(autoRoute('/list-all'), { query: '?scope=all' })
+  ok(guardedList.value.items.some(item => item.id === once.id), 'a guarded record stays listed even when its original send is older than 24 h')
+  await body(autoRoute('/clear-history'), { query: '?scope=all', body: {} })
+  ok(autoTable.get(once.id) !== undefined, 'Clear history never removes an unresolved auto-continue')
+
+  await setAutoWaitingDue(once.id)
+  await fireWhenArmed(autoHost)
+  await until(() => autoHost.prompts.length === promptsAfterOriginal + 1, 'the automatic continuation prompt')
+  const autoPrompt = autoHost.prompts.at(-1)
+  equal(autoPrompt.requestId, 'dsm-auto-' + once.id + '-1', 'the continuation has its own attempt request id')
+  equal(autoPrompt.sessionId, autoSession, 'the continuation goes to the same conversation')
+  equal(autoPrompt.mode, 'queue', 'the continuation queues like an ordinary prompt')
+  equal(autoPrompt.clientTimeZone, 'Asia/Hong_Kong', 'the record zone is replayed on the continuation')
+  equal(autoPrompt.content, [{ type: 'text', text: localeCore.CONTINUE_PROMPT }],
+    'the continuation carries the exact fixed prompt once')
+  equal(autoPrompt.content[0].text,
+    'Continue from where you left off. Review what you have already completed, identify what remains unfinished, and resume the task without repeating completed work. Make sure nothing is missed.',
+    'the prompt copy is verbatim')
+  await until(() => stored(autoHost, once.id).autoContinue.state === 'sending', 'the guard to await the continuation turn')
+  equal(stored(autoHost, once.id).autoContinue.attempts, 1, 'one automatic attempt is reserved before prompting')
+  claim(autoPrompt.requestId, 3)
+  endTurn(3, { kind: 'completed' })
+  await until(() => stored(autoHost, once.id).autoContinue.state === 'done', 'the continued turn to complete')
+  equal(stored(autoHost, once.id).autoContinue.attempts, 1, 'the completed run records one continuation')
+  equal(autoHost.prompts.length, promptsAfterOriginal + 1, 'the once budget sends exactly one continuation')
+
+  // Permanent failures never trigger a continuation.
+  const authFailed = await schedule(autoHost, { text: 'auth failed', autoContinue: 1, duePast: true })
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, authFailed.id).status === 'sent', 'the auth-failure turn to be accepted')
+  const authBefore = autoHost.prompts.length
+  claim(autoHost.prompts.at(-1).requestId, 4)
+  endTurn(4, { kind: 'error', error: { code: 'AUTH', message: 'bad credential' } })
+  await until(() => stored(autoHost, authFailed.id).autoContinue.state === 'stopped', 'a permanent error to stop the guard')
+  equal(stored(autoHost, authFailed.id).autoContinue.failureCode, 'AUTH', 'the terminal failure is recorded')
+  equal(stored(autoHost, authFailed.id).autoContinue.attempts, 0, 'a permanent error spends no attempt')
+  equal(autoHost.prompts.length, authBefore, 'a permanent error sends no continuation')
+
+  // Budget one is exhausted after its single automatic turn fails.
+  const retryable = await schedule(autoHost, { text: 'budget one task', autoContinue: 1, duePast: true })
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, retryable.id).status === 'sent', 'the budget-one original to be accepted')
+  claim(autoHost.prompts.at(-1).requestId, 5)
+  endTurn(5, { kind: 'error', error: { code: 'TIMEOUT', message: 'stream idle timeout' } })
+  await until(() => stored(autoHost, retryable.id).autoContinue.state === 'waiting', 'the budget-one guard to wait')
+  await setAutoWaitingDue(retryable.id)
+  await fireWhenArmed(autoHost)
+  await until(() => autoHost.prompts.at(-1).requestId === 'dsm-auto-' + retryable.id + '-1', 'the first automatic attempt')
+  const firstAuto = autoHost.prompts.at(-1)
+  const promptsAfterFirstAuto = autoHost.prompts.length
+  claim(firstAuto.requestId, 6)
+  endTurn(6, { kind: 'error', error: { code: 'STREAM_CLOSED', message: 'stream ended early' } })
+  await until(() => stored(autoHost, retryable.id).autoContinue.state === 'exhausted', 'the spent guard to need attention')
+  const exhaustedAuto = stored(autoHost, retryable.id).autoContinue
+  equal(exhaustedAuto.attempts, 1, 'the one automatic attempt is counted')
+  equal(exhaustedAuto.max, 1, 'the budget remains one')
+  equal('nextAttemptAt' in exhaustedAuto, false, 'an exhausted guard has no next attempt armed')
+  equal(exhaustedAuto.failureCode, 'STREAM_CLOSED', 'the last disconnect code is kept')
+  equal(autoHost.prompts.length, promptsAfterFirstAuto, 'no second automatic prompt is sent at the budget')
+  await until(() => autoHost.state.timer === null, 'no timer remains armed for an exhausted guard')
+
+  const exhaustedList = await body(autoRoute('/list-all'), { query: '?scope=all' })
+  const exhaustedRow = exhaustedList.value.items.find(item => item.id === retryable.id)
+  ok(exhaustedRow !== undefined, 'the exhausted guard stays visible for attention')
+  equal(exhaustedRow.autoContinue.state, 'exhausted', 'the wire row carries the exhausted state')
+  await autoTable.put(retryable.id, { ...stored(autoHost, retryable.id), sentAt: new Date(Date.now() - 25 * 3_600_000).toISOString() })
+  const agedExhausted = await body(autoRoute('/list-all'), { query: '?scope=all' })
+  ok(agedExhausted.value.items.some(item => item.id === retryable.id), 'an exhausted guard is not hidden by the 24 h accepted window')
+  const agedStrip = await body(autoRoute('/list'), { query: '?sessionId=' + autoSession })
+  ok(agedStrip.value.items.some(item => item.id === retryable.id), 'the composer strip keeps an aged exhausted guard too')
+  ok(exhaustedList.value.finished < autoTable.size, 'no unresolved automatic guard is counted as finished history')
+
+  // The user can explicitly choose one more attempt.
+  const more = await body(autoRoute('/continue-more'), { body: { id: retryable.id } })
+  equal(more.ok, true, 'Continue once more is accepted for an exhausted guard')
+  equal(more.value.message.autoContinue.state, 'waiting', 'the extra attempt is scheduled')
+  equal(more.value.message.autoContinue.max, 2, 'the budget grows by one for this choice')
+  equal(more.value.message.autoContinue.attempts, 1, 'previous attempts still count')
+  await until(() => autoHost.state.timer !== null, 'the extra attempt timer to arm')
+  await fireWhenArmed(autoHost)
+  await until(() => autoHost.prompts.at(-1).requestId === 'dsm-auto-' + retryable.id + '-2', 'the manually requested extra attempt')
+  const extraPrompt = autoHost.prompts.at(-1)
+  claim(extraPrompt.requestId, 7)
+  endTurn(7, { kind: 'completed' })
+  await until(() => stored(autoHost, retryable.id).autoContinue.state === 'done', 'the extra attempt to complete')
+  equal(stored(autoHost, retryable.id).autoContinue.attempts, 2, 'two automatic continuations were sent in total')
+  equal(stored(autoHost, retryable.id).autoContinue.max, 2, 'the expanded budget is stored')
+  equal(autoHost.prompts.filter(item => item.requestId === extraPrompt.requestId).length, 1, 'the extra attempt is sent once')
+
+  // Stop/dismiss and the route guards.
+  const dismissible = await schedule(autoHost, { text: 'dismiss me', autoContinue: 1, duePast: true })
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, dismissible.id).status === 'sent', 'the dismissible original to be accepted')
+  claim(autoHost.prompts.at(-1).requestId, 8)
+  endTurn(8, { kind: 'error', error: { code: 'TIMEOUT', message: 'timed out' } })
+  await until(() => stored(autoHost, dismissible.id).autoContinue.state === 'waiting', 'the dismissible guard to wait')
+  const stoppedAuto = await body(autoRoute('/auto-stop'), { body: { id: dismissible.id } })
+  equal(stoppedAuto.value.message.autoContinue.state, 'stopped', 'Turn off auto-continue stops a waiting guard')
+  equal('nextAttemptAt' in stoppedAuto.value.message.autoContinue, false, 'the stopped guard has no timer instant')
+  equal((await body(autoRoute('/continue-more'), { body: { id: dismissible.id } })).error?.code, 'not-exhausted',
+    'Continue once more is only for an exhausted guard')
+  equal((await body(autoRoute('/auto-stop'), { body: { id: dismissible.id } })).error?.code, 'not-active',
+    'a stopped guard has nothing left to turn off')
+  equal((await body(autoRoute('/continue-more'), { body: { id: 'nope' } })).error?.code, 'not-found', 'an unknown id is reported')
+  equal((await body(autoRoute('/continue-more'), { body: {} })).error?.code, 'invalid-request', 'an id is required')
+  equal((await body(autoRoute('/auto-stop'), { body: {} })).error?.code, 'invalid-request', 'auto-stop also needs an id')
+  equal((await body(autoRoute('/continue-more'), { body: { id: plainRecord.id } })).error?.code, 'not-found',
+    'the cancelled unguarded record no longer exists')
+  equal((await body(autoRoute('/auto-stop'), { body: { id: authFailed.id } })).error?.code, 'not-active',
+    'a settled guard cannot be stopped again')
+  const capped = await schedule(autoHost, { text: 'at the cap', autoContinue: 1, duePast: true })
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, capped.id).status === 'sent', 'the capped record original to be accepted')
+  await autoTable.put(capped.id, {
+    ...stored(autoHost, capped.id),
+    autoContinue: { max: 10, attempts: 10, state: 'exhausted' },
+  })
+  equal((await body(autoRoute('/continue-more'), { body: { id: capped.id } })).error?.code, 'auto-limit',
+    'Continue once more respects the absolute cap')
+
+  // Newer user input supersedes a pending automatic continuation.
+  const superseded = await schedule(autoHost, { text: 'supersede me', autoContinue: 2, duePast: true })
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, superseded.id).status === 'sent', 'the superseded original to be accepted')
+  claim(autoHost.prompts.at(-1).requestId, 9)
+  endTurn(9, { kind: 'error', error: { code: 'TRANSPORT', message: 'offline' } })
+  await until(() => stored(autoHost, superseded.id).autoContinue.state === 'waiting', 'the superseded guard to wait')
+  const beforeManual = autoHost.prompts.length
+  claim('manual-new-work', 10)
+  await until(() => stored(autoHost, superseded.id).autoContinue.state === 'stopped', 'newer user input to cancel the pending continuation')
+  ok(stored(autoHost, superseded.id).autoContinue.detail.includes('another message'), 'the cancellation reason is recorded')
+  equal(autoHost.prompts.length, beforeManual, 'no automatic continuation is sent after the user takes over')
+
+  // A newer scheduled delivery also supersedes an older waiting guard before
+  // the same delivery pass can fire it.
+  const olderWaiting = await schedule(autoHost, { text: 'older waiting task', autoContinue: 2, duePast: true })
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, olderWaiting.id).status === 'sent', 'the older waiting original to be accepted')
+  claim(autoHost.prompts.at(-1).requestId, 12)
+  endTurn(12, { kind: 'error', error: { code: 'TRANSPORT', message: 'offline' } })
+  await until(() => stored(autoHost, olderWaiting.id).autoContinue.state === 'waiting', 'the older guard to wait')
+  const newer = await schedule(autoHost, { text: 'newer scheduled intent', duePast: true })
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, newer.id).status === 'sent', 'the newer scheduled message to be accepted')
+  await until(() => stored(autoHost, olderWaiting.id).autoContinue.state === 'stopped', 'the newer delivery to supersede the older guard')
+  ok(stored(autoHost, olderWaiting.id).autoContinue.detail.includes('another message'), 'the newer scheduled message is named as the reason')
+
+  // Removing the queued original prompt also drops its guard.
+  const queuedGone = await schedule(autoHost, { text: 'removed before running', autoContinue: 1, duePast: true })
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, queuedGone.id).status === 'sent', 'the queued original to be accepted')
+  autoHost.emit('agent/inbox/discarded', { message: { source: { rpcId: 'dsm-' + queuedGone.id } } })
+  await until(() => stored(autoHost, queuedGone.id).autoContinue.state === 'stopped', 'removing the queued prompt to stop its guard')
+  ok(stored(autoHost, queuedGone.id).autoContinue.detail.includes('removed from the queue'), 'the removed-prompt reason is recorded')
+
+  // A refused auto prompt consumes the reserved attempt and surfaces for review.
+  const refusedAuto = await schedule(autoHost, { text: 'refused continuation', autoContinue: 1, duePast: true })
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, refusedAuto.id).status === 'sent', 'the refused-continuation original to be accepted')
+  claim(autoHost.prompts.at(-1).requestId, 11)
+  endTurn(11, { kind: 'error', error: { code: 'TRANSPORT', message: 'offline' } })
+  await until(() => stored(autoHost, refusedAuto.id).autoContinue.state === 'waiting', 'the refused-continuation guard to wait')
+  await setAutoWaitingDue(refusedAuto.id)
+  autoHost.state.promptError = Object.assign(new Error('queue refused'), { code: 'session/refused' })
+  await fireWhenArmed(autoHost)
+  await until(() => stored(autoHost, refusedAuto.id).autoContinue.state === 'exhausted', 'a prompt rejection to surface as exhausted')
+  const rejectedAuto = stored(autoHost, refusedAuto.id).autoContinue
+  equal(rejectedAuto.attempts, 1, 'the rejected prompt still consumes its reserved attempt')
+  ok(rejectedAuto.detail.includes('session/refused'), 'the rejection reason is kept')
+  equal(rejectedAuto.state === 'exhausted' && rejectedAuto.max === 1, true, 'a one-attempt guard stops for review')
+
+  // Clear history now removes only the settled guards; unresolved ones stay.
+  const resolvedCount = autoTable.size
+  const clearGuarded = await body(autoRoute('/clear-history'), { query: '?scope=all', body: {} })
+  equal(clearGuarded.ok, true, 'Clear history answers over guarded records')
+  equal(autoTable.get(retryable.id), undefined, 'the resolved, completed guard may be cleared')
+  ok(autoTable.get(refusedAuto.id) !== undefined, 'the exhausted guard survives the clear')
+  ok(autoTable.get(capped.id) !== undefined, 'the capped exhausted guard survives the clear')
+  ok(autoTable.size < resolvedCount, 'finished records are still cleared')
+  equal(autoTable.get(dismissible.id), undefined, 'a stopped guard is finished history and may be cleared')
+  equal(autoTable.get(authFailed.id), undefined, 'a permanently failed guard is finished history and may be cleared')
 
   active = undefined
   return { assertions }

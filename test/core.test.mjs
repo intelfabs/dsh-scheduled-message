@@ -9,6 +9,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  AUTO_CONTINUE_CHOICES,
+  AUTO_CONTINUE_DELAYS_MS,
+  AUTO_CONTINUE_FAILURE_CODES,
+  AUTO_CONTINUE_MAX_CAP,
+  AUTO_CONTINUE_STATES,
+  CONTINUE_PROMPT,
   COMPATIBLE_VERSIONS,
   CONFLICT_WINDOW_MS,
   DOMAIN_NAME,
@@ -26,16 +32,20 @@ import {
   RECORD_STATUSES,
   RETENTION_MS,
   SENT_WINDOW_MS,
+  autoContinueRetryDelayMs,
+  autoContinueUnresolved,
   buildRrule,
   countPending,
   dayLabel,
   deepSeekPeakNotice,
   describeDue,
   describePeakWindows,
+  earliestAutoContinue,
   earliestPending,
   estimateBase64Bytes,
   groupRecords,
   historyTargets,
+  isAutoContinueFailure,
   isDeepSeekModel,
   isDeepSeekPeak,
   isLate,
@@ -1113,4 +1123,164 @@ test('two messages to one conversation conflict only when they are close', () =>
     0,
     'a record without an instant is ignored',
   )
+})
+
+// ---------------------------------------------------------------- auto-continue
+
+test('auto-continue copy, choices and retry policy are fixed shared constants', () => {
+  assert.equal(
+    CONTINUE_PROMPT,
+    'Continue from where you left off. Review what you have already completed, identify what remains unfinished, and resume the task without repeating completed work. Make sure nothing is missed.',
+  )
+  assert.deepEqual([...AUTO_CONTINUE_CHOICES], [1, 2, 3, 5])
+  assert.deepEqual([...AUTO_CONTINUE_FAILURE_CODES], ['TRANSPORT', 'TIMEOUT', 'STREAM_CLOSED', 'SERVER'])
+  assert.deepEqual([...AUTO_CONTINUE_DELAYS_MS], [15_000, 45_000, 120_000, 300_000, 600_000])
+  assert.equal(AUTO_CONTINUE_MAX_CAP, 10)
+  assert.deepEqual([...AUTO_CONTINUE_STATES], ['armed', 'waiting', 'sending', 'done', 'exhausted', 'stopped'])
+  for (const code of AUTO_CONTINUE_FAILURE_CODES) assert.equal(isAutoContinueFailure(code), true)
+  for (const code of ['AUTH', 'QUOTA', 'RATE_LIMIT', 'INVALID_REQUEST', 'CONTEXT_WINDOW_EXCEEDED', 'ABORTED', 'UNKNOWN', '', null]) {
+    assert.equal(isAutoContinueFailure(code), false, `${String(code)} is not a disconnect`)
+  }
+  assert.equal(autoContinueRetryDelayMs(0), 15_000)
+  assert.equal(autoContinueRetryDelayMs(1), 45_000)
+  assert.equal(autoContinueRetryDelayMs(2), 120_000)
+  assert.equal(autoContinueRetryDelayMs(3), 300_000)
+  assert.equal(autoContinueRetryDelayMs(4), 600_000)
+  assert.equal(autoContinueRetryDelayMs(99), 600_000, 'later attempts hold at the longest gap')
+  assert.equal(autoContinueRetryDelayMs(-1), 15_000, 'a malformed index uses the first gap')
+})
+
+test('create and update validate the automatic-continuation budget', () => {
+  for (const max of AUTO_CONTINUE_CHOICES) {
+    const created = validateCreateRequest(baseRequest({ autoContinue: max }), NOW)
+    assert.equal(created.ok, true, `budget ${max} is accepted`)
+    assert.equal(created.value.autoContinue, max)
+  }
+  const off = validateCreateRequest(baseRequest(), NOW)
+  assert.equal('autoContinue' in off.value, false, 'off adds no field to the old request shape')
+  const explicitOff = validateCreateRequest(baseRequest({ autoContinue: null }), NOW)
+  assert.equal('autoContinue' in explicitOff.value, false, 'null means off')
+  for (const bad of [0, 4, 6, -1, 1.5, '1', true, {}, []]) {
+    assert.equal(validateCreateRequest(baseRequest({ autoContinue: bad }), NOW).code, 'invalid-auto-continue',
+      `create refuses ${JSON.stringify(bad)}`)
+  }
+  assert.equal(validateCreateRequest(baseRequest({ repeat: 'daily', autoContinue: 1 }), NOW).code,
+    'auto-continue-with-repeat', 'Repeat and auto-continue are mutually exclusive')
+
+  assert.equal(validateUpdateRequest(updateBase({ autoContinue: 3 }), UPDATE_NOW).value.autoContinue, 3)
+  assert.equal(validateUpdateRequest(updateBase({ autoContinue: null }), UPDATE_NOW).value.autoContinue, null)
+  assert.equal(validateUpdateRequest(updateBase({ autoContinue: 4 }), UPDATE_NOW).code, 'invalid-auto-continue')
+  assert.equal(validateUpdateRequest(updateBase({ autoContinue: 'once' }), UPDATE_NOW).code, 'invalid-auto-continue')
+})
+
+test('parseRecord keeps a valid auto-continue guard and refuses an ambiguous one', () => {
+  const waiting = parseRecord({
+    ...V2_NEW,
+    status: 'sent',
+    sentAt: UTC_ZERO_PAD,
+    autoContinue: {
+      max: 3,
+      attempts: 1,
+      state: 'waiting',
+      nextAttemptAt: '2026-11-15T00:00:15.000Z',
+      failureCode: 'TRANSPORT',
+      detail: 'x'.repeat(MAX_ERROR_CHARS + 50),
+      unknown: 'ignored',
+    },
+  })
+  assert.deepEqual(waiting.autoContinue, {
+    max: 3,
+    attempts: 1,
+    state: 'waiting',
+    nextAttemptAt: '2026-11-15T00:00:15.000Z',
+    failureCode: 'TRANSPORT',
+    detail: 'x'.repeat(MAX_ERROR_CHARS),
+  })
+  const exhausted = parseRecord({
+    ...V1_RECORD,
+    status: 'sent',
+    sentAt: UTC_ZERO_PAD,
+    autoContinue: { max: 10, attempts: 10, state: 'exhausted', nextAttemptAt: 'ignored when not waiting', detail: 'gave up' },
+  })
+  assert.deepEqual(exhausted.autoContinue, { max: 10, attempts: 10, state: 'exhausted', detail: 'gave up' })
+  const cleared = parseRecord({ ...V1_RECORD, autoContinue: null })
+  assert.equal('autoContinue' in cleared, false, 'null is stored as no guard')
+  assert.equal('autoContinue' in migrateRecord(V1_RECORD), false, 'older records need no guard')
+  assert.equal(migrateRecord({ ...V2_NEW, autoContinue: { max: 1, attempts: 0, state: 'armed' } }).autoContinue.state, 'armed')
+
+  assert.throws(() => parseRecord({ ...V1_RECORD, autoContinue: 'yes' }), /autoContinue must be an object/)
+  for (const bad of [
+    { max: 0, attempts: 0, state: 'armed' },
+    { max: 11, attempts: 0, state: 'armed' },
+    { max: 2.5, attempts: 0, state: 'armed' },
+    { max: 1, attempts: 2, state: 'sending' },
+    { max: 1, attempts: -1, state: 'armed' },
+    { max: 1, attempts: 0, state: 'sleeping' },
+    { max: 1, attempts: 0, state: 'waiting' },
+    { max: 1, attempts: 0, state: 'waiting', nextAttemptAt: 'tomorrow' },
+  ]) {
+    assert.throws(() => parseRecord({ ...V1_RECORD, autoContinue: bad }), /autoContinue|auto-continue|unknown autoContinue/,
+      `guards reject ${JSON.stringify(bad)}`)
+  }
+})
+
+test('auto-continue guards hold retention, history clearing and grouping until settled', () => {
+  const now = Date.parse('2026-11-15T08:00:00.000Z')
+  const sentAt = '2026-11-14T08:00:00.000Z'
+  const make = (id, autoContinue, overrides = {}) => ({
+    ...V2_NEW,
+    id,
+    dueAt: '2026-11-14T09:00:00.000Z',
+    sentAt,
+    status: 'sent',
+    ...(autoContinue === undefined ? {} : { autoContinue }),
+    ...overrides,
+  })
+  const waiting = make('waiting', {
+    max: 2,
+    attempts: 0,
+    state: 'waiting',
+    nextAttemptAt: '2026-11-15T08:00:15.000Z',
+  }, { dueAt: '2026-11-14T09:00:00.000Z' })
+  const later = make('later', {
+    max: 1,
+    attempts: 0,
+    state: 'waiting',
+    nextAttemptAt: '2026-11-15T08:05:00.000Z',
+  }, { dueAt: '2026-11-14T09:02:00.000Z' })
+  const exhausted = make('exhausted', { max: 1, attempts: 1, state: 'exhausted' }, { dueAt: '2026-11-14T09:01:00.000Z' })
+  const done = make('done', { max: 1, attempts: 1, state: 'done' })
+  const stopped = make('stopped', { max: 1, attempts: 0, state: 'stopped' })
+  const oldSent = make('old', undefined, { sentAt: '2026-11-01T00:00:00.000Z' })
+  const records = [done, exhausted, later, waiting, stopped, oldSent]
+
+  for (const record of [waiting, exhausted]) {
+    assert.equal(autoContinueUnresolved(record), true, record.id + ' is unresolved')
+  }
+  for (const record of [done, stopped, oldSent, { ...waiting, status: 'pending' }, { ...oldSent, status: 'failed' }]) {
+    assert.equal(autoContinueUnresolved(record), false, `${record.id}/${record.status} is resolved or not delivered`)
+  }
+  assert.equal(earliestAutoContinue(records), waiting, 'the earliest waiting instant wins')
+  assert.equal(earliestAutoContinue([done, exhausted, oldSent]), undefined, 'only waiting guards need a timer')
+  assert.equal(
+    earliestAutoContinue([{ ...waiting, autoContinue: { ...waiting.autoContinue, nextAttemptAt: 'bad' } }]),
+    undefined,
+    'a malformed instant is ignored',
+  )
+
+  assert.deepEqual(pruneTargets(records, now + RETENTION_MS + 86_400_000).sort(), ['done', 'old', 'stopped'],
+    'unresolved guards are never age-pruned; settled ones are')
+  assert.deepEqual(historyTargets(records).sort(), ['done', 'old', 'stopped'],
+    'Clear history skips armed, waiting, sending and exhausted guards')
+  assert.deepEqual(historyTargets([{ ...waiting, state: 'armed', attempts: 0, nextAttemptAt: undefined }]), [],
+    'an armed guard is unresolved too')
+
+  const groups = groupRecords(records, now, 'UTC')
+  assert.equal(groups[0].kind, 'autoContinue', 'unresolved delivered guards come first')
+  assert.deepEqual(groups[0].rows.map(record => record.id), ['waiting', 'exhausted', 'later'],
+    'the auto-continue group follows the original due order')
+  const accepted = groups.find(group => group.kind === 'sent')
+  assert.deepEqual(accepted.rows.map(record => record.id).sort(), ['done', 'stopped'],
+    'settled guarded records join ordinary accepted history')
+  assert.equal(accepted.rows.some(record => record.id === 'old'), false, 'the accepted group keeps its 24 h window')
 })

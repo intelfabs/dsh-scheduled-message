@@ -15,6 +15,7 @@ import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { buildClient } from '../scripts/build-client.mjs'
+import { CONTINUE_PROMPT } from '../lib/core.js'
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 const read = relative => readFileSync(join(ROOT, relative), 'utf8')
@@ -25,12 +26,12 @@ function noop() {}
 const fakeReact = {
   createElement: (type, props, ...children) => ({ type, props: props ?? {}, children }),
   Fragment: 'Fragment',
-  useCallback: noop,
+  useCallback: fn => fn,
   useEffect: noop,
   useId: () => 'id',
-  useMemo: () => undefined,
+  useMemo: fn => fn(),
   useRef: () => ({ current: null }),
-  useState: value => [value, noop],
+  useState: value => [typeof value === 'function' ? value() : value, noop],
   useSyncExternalStore: () => 0,
 }
 
@@ -968,4 +969,279 @@ test('the compose dialog offers a new conversation only for a resolvable workspa
   assert.equal(loading.newTarget, null)
   assert.equal(loading.unavailable, true, 'an unloaded target list disables the option')
   assert.equal(loading.defaultChoice, 'session', 'an unloaded target list does not promise a new conversation')
+})
+
+// ---------------------------------------------------------------- auto-continue UI
+
+/** Flatten a fake React tree into an array of elements for lookup. */
+function nodesOf(root) {
+  const out = []
+  const walk = (node) => {
+    if (node === null || node === undefined) return
+    if (Array.isArray(node)) {
+      for (const child of node) walk(child)
+      return
+    }
+    if (typeof node !== 'object') return
+    if (typeof node.type === 'function') {
+      walk(node.type(node.props ?? {}))
+      return
+    }
+    out.push(node)
+    walk(node.children)
+  }
+  walk(root)
+  return out
+}
+
+test('auto-continue view follows the guard lifecycle and never hides attention', async () => {
+  const internals = await loadInternals()
+  const en = JSON.parse(read('locale/en.json'))
+  const zh = JSON.parse(read('locale/zh.json'))
+  const sentAt = '2026-11-15T07:00:00.000Z'
+  const guard = (autoContinue, overrides = {}) => makeRecord({ status: 'sent', sentAt, autoContinue, ...overrides })
+
+  assert.equal(internals.autoContinueView(makeRecord({})), null, 'a record without a guard has no tag')
+  assert.equal(internals.autoContinueView(makeRecord({ status: 'cancelled', autoContinue: { max: 1, attempts: 0, state: 'armed' } })), null,
+    'a cancelled delivery shows no auto-continue tag')
+  assert.deepEqual(
+    internals.autoContinueView(makeRecord({ status: 'pending', autoContinue: { max: 2, attempts: 0, state: 'armed' } })),
+    { state: 'planned', key: 'auto.planned', params: { max: 2 }, tone: 'muted' },
+    'a pending guarded message advertises its budget before delivery',
+  )
+  assert.deepEqual(
+    internals.autoContinueView(guard({ max: 3, attempts: 0, state: 'armed' })),
+    { state: 'armed', key: 'auto.statusArmed', params: { max: 3 }, tone: 'active' },
+  )
+  assert.deepEqual(
+    internals.autoContinueView(guard({ max: 2, attempts: 0, state: 'waiting', nextAttemptAt: '2026-11-15T07:00:15.000Z' })),
+    {
+      state: 'waiting',
+      key: 'auto.statusWaiting',
+      params: { next: 1, max: 2 },
+      tone: 'active',
+      nextAttemptAt: '2026-11-15T07:00:15.000Z',
+    },
+  )
+  assert.deepEqual(
+    internals.autoContinueView(guard({ max: 3, attempts: 2, state: 'sending' })),
+    { state: 'sending', key: 'auto.statusSending', params: { attempt: 2, max: 3 }, tone: 'active' },
+  )
+  assert.equal(internals.autoContinueView(guard({ max: 2, attempts: 0, state: 'done' })), null,
+    'a healthy guarded turn needs no badge')
+  assert.deepEqual(
+    internals.autoContinueView(guard({ max: 2, attempts: 2, state: 'done' })),
+    { state: 'done', key: 'auto.statusDone', params: { attempts: 2 }, tone: 'done' },
+  )
+  assert.deepEqual(
+    internals.autoContinueView(guard({ max: 1, attempts: 1, state: 'exhausted', failureCode: 'TRANSPORT' })),
+    { state: 'exhausted', key: 'auto.statusExhausted', params: { attempts: 1, max: 1 }, tone: 'warn' },
+  )
+  assert.deepEqual(
+    internals.autoContinueView(guard({ max: 1, attempts: 0, state: 'stopped' })),
+    { state: 'stopped', key: 'auto.statusStopped', params: { attempts: 0 }, tone: 'muted' },
+  )
+
+  const t = translate(en)
+  assert.equal(t('auto.once'), 'Once')
+  assert.equal(t('auto.times', { count: 3 }), '3 times')
+  assert.equal(internals.autoCountLabel(t, 1), 'Once')
+  assert.equal(internals.autoCountLabel(t, 5), '5 times')
+  for (const key of [
+    'auto.planned', 'auto.statusArmed', 'auto.statusWaiting', 'auto.statusSending', 'auto.statusDone',
+    'auto.statusExhausted', 'auto.statusStopped', 'dialog.autoContinue', 'dialog.autoContinueHint',
+    'dialog.autoContinueRepeat', 'dialog.autoContinueMax', 'dialog.autoContinueDetail', 'dialog.autoContinuePrompt',
+    'editor.autoContinue', 'panel.autoContinueGroup', 'panel.continueMore', 'panel.turnOffAuto',
+    'panel.noticeContinueMore', 'panel.noticeAutoStopped', 'dock.continueMore', 'dock.turnOffAuto',
+  ]) {
+    assert.ok(key in en, 'English defines ' + key)
+    assert.ok(key in zh, 'Chinese defines ' + key)
+  }
+})
+
+test('the auto-continue control is off by default, reveals choices when checked and locks under Repeat', async () => {
+  const internals = await loadInternals()
+  const en = JSON.parse(read('locale/en.json'))
+  const t = translate(en)
+  const changes = []
+  const off = nodesOf(internals.AutoContinueControl({ t, value: null, onChange: value => changes.push(value) }))
+  assert.equal(off[0].type, 'div')
+  assert.ok(off[0].props.className.includes('dsm-repeat'))
+  const offInput = off.find(node => node.type === 'input')
+  assert.equal(offInput.props.type, 'checkbox')
+  assert.equal(offInput.props.checked, false, 'the tick box starts unticked')
+  assert.equal(offInput.props.disabled, false)
+  assert.equal(off.some(node => node.type === 'select'), false, 'no budget selector while off')
+  assert.ok(off.some(node => node.children?.includes?.(en['dialog.autoContinueHint'])))
+  offInput.props.onChange({ target: { checked: true } })
+  assert.deepEqual(changes, [1], 'ticking selects the default budget of one')
+
+  const picked = []
+  const on = nodesOf(internals.AutoContinueControl({ t, value: 3, onChange: value => picked.push(value) }))
+  const onInput = on.find(node => node.type === 'input')
+  assert.equal(onInput.props.checked, true)
+  const select = on.find(node => node.type === 'select')
+  assert.equal(select.props.value, '3')
+  assert.equal(select.props['aria-label'], en['dialog.autoContinueMax'])
+  const options = on.filter(node => node.type === 'option')
+  assert.deepEqual(options.map(option => option.props.value), ['1', '2', '3', '5'])
+  assert.deepEqual(options.map(option => option.children[0]), ['Once', '2 times', '3 times', '5 times'])
+  select.props.onChange({ target: { value: '5' } })
+  assert.deepEqual(picked, [5])
+  onInput.props.onChange({ target: { checked: false } })
+  assert.deepEqual(picked, [5, null])
+  const prompt = on.find(node => node.props?.className === 'dsm-auto-prompt')
+  assert.equal(prompt.children[0], t('dialog.autoContinuePrompt', { prompt: CONTINUE_PROMPT }))
+  assert.ok(prompt.children[0].includes(CONTINUE_PROMPT), 'the exact prompt is shown before the user opts in')
+
+  const locked = nodesOf(internals.AutoContinueControl({ t, value: null, unavailable: true, onChange: noop }))
+  const lockedInput = locked.find(node => node.type === 'input')
+  assert.equal(lockedInput.props.disabled, true)
+  assert.ok(locked.some(node => String(node.props?.className).includes('dsm-check-off')))
+  assert.ok(locked.some(node => node.children?.includes?.(en['dialog.autoContinueRepeat'])))
+})
+
+test('the compose dialog and pending editor both place the matching tick box', async () => {
+  const internals = await loadInternals()
+  const en = JSON.parse(read('locale/en.json'))
+  const t = translate(en)
+  const previousDocument = globalThis.document
+  globalThis.document = { activeElement: null, body: {}, documentElement: { getAttribute: () => 'en' } }
+  try {
+    const dialog = internals.ScheduleDialog({
+      t,
+      zone: 'UTC',
+      mode: 'create',
+      modelName: undefined,
+      initial: undefined,
+      repeatLocked: false,
+      previewText: 'run the long task',
+      attachmentCount: 0,
+      destination: null,
+      others: [],
+      onClose: noop,
+      onSubmit: async () => {},
+    })
+    assert.ok(dialog.props.className.includes('dsm-backdrop'), 'the dialog still renders through its portal')
+    const boxes = nodesOf(dialog).filter(node => node.type === 'input' && node.props.type === 'checkbox')
+    assert.equal(boxes.length, 2, 'Repeat and Auto-continue are two matching opt-in checkboxes')
+    const texts = nodesOf(dialog).flatMap(node => Array.isArray(node.children) ? node.children.filter(child => typeof child === 'string') : [])
+    assert.ok(texts.includes(en['dialog.repeat']), 'Repeat keeps its place')
+    assert.ok(texts.includes(en['dialog.autoContinue']), 'the new tick box uses the same dialog')
+    assert.equal(nodesOf(dialog).some(node => String(node.props?.className).split(' ').includes('dsm-auto-control')), true,
+      'the dialog mounts the shared control on the right of the flow')
+    assert.equal(nodesOf(dialog).some(node => node.props?.className === 'dsm-auto-prompt'), false,
+      'an unticked dialog stays compact')
+  } finally {
+    if (previousDocument === undefined) delete globalThis.document
+    else globalThis.document = previousDocument
+  }
+
+  // The editor renders the same control from draft.autoMax and sends only a changed budget.
+  const guarded = makeRecord({
+    status: 'pending',
+    autoContinue: { max: 2, attempts: 0, state: 'armed' },
+  })
+  const draft = internals.draftOf(guarded, UTC)
+  assert.equal(draft.autoMax, 2, 'the editor draft reads the record budget')
+  assert.equal(internals.buildUpdate(guarded, internals.draftPayload(draft, UTC)), null, 'an untouched guard sends no update')
+  assert.equal(internals.buildUpdate(guarded, internals.draftPayload({ ...draft, autoMax: 5 }, UTC)).autoContinue, 5)
+  assert.equal(internals.buildUpdate(guarded, internals.draftPayload({ ...draft, autoMax: null }, UTC)).autoContinue, null)
+  assert.equal(
+    internals.buildUpdate(makeRecord({}), internals.draftPayload(internals.draftOf(makeRecord({}), UTC), UTC)),
+    null,
+    'an unguarded untouched record sends no update at all',
+  )
+  const switchedOn = internals.buildUpdate(makeRecord({}), internals.draftPayload({ ...internals.draftOf(makeRecord({}), UTC), autoMax: 1 }, UTC))
+  assert.equal(switchedOn.autoContinue, 1, 'ticking the box adds only the chosen budget')
+  const source = read('client.src.js')
+  assert.ok((source.match(/h\(AutoContinueControl, \{/g) ?? []).length >= 2,
+    'both the Schedule dialog and the pending editor mount the shared control')
+})
+
+test('the Scheduled tab and composer strip render auto-continue status and attention actions', async () => {
+  const internals = await loadInternals()
+  const en = JSON.parse(read('locale/en.json'))
+  const t = translate(en)
+  const exhaustedRecord = makeRecord({
+    id: 'auto-exhausted',
+    status: 'sent',
+    sentAt: '2026-11-15T07:00:00.000Z',
+    imageCount: 0,
+    fileCount: 0,
+    autoContinue: {
+      max: 1,
+      attempts: 1,
+      state: 'exhausted',
+      failureCode: 'TRANSPORT',
+      detail: 'TRANSPORT: socket closed',
+    },
+  })
+  const model = internals.cardModel(exhaustedRecord, UTC, null)
+  assert.equal(model.sent, true)
+  assert.equal(model.autoInfo.state, 'exhausted')
+  let more = 0
+  let off = 0
+  const card = internals.RecordCard({
+    t,
+    model,
+    busy: false,
+    confirming: false,
+    onOpen: noop,
+    onSendNow: noop,
+    onRetry: noop,
+    onEdit: noop,
+    onAskDelete: noop,
+    onDelete: noop,
+    onDeleteDismiss: noop,
+    onContinueMore: record => {
+      assert.equal(record.id, exhaustedRecord.id)
+      more += 1
+    },
+    onStopAuto: record => {
+      assert.equal(record.id, exhaustedRecord.id)
+      off += 1
+    },
+  })
+  assert.ok(card.props.className.includes('dsm-card-attention'), 'needs-attention is a distinct visible card state')
+  assert.equal(card.props.tabIndex, undefined, 'an exhausted accepted card still does not open the pending editor')
+  const cardNodes = nodesOf(card)
+  assert.ok(cardNodes.some(node => node.props?.className === 'dsm-auto-tag dsm-auto-tag-warn'))
+  assert.ok(cardNodes.some(node => node.children?.includes?.('Auto-continue used 1/1 · needs attention')))
+  assert.ok(cardNodes.some(node => node.children?.includes?.('TRANSPORT: socket closed')))
+  const moreButton = cardNodes.find(node => node.type === 'button' && node.props.title === en['panel.continueMore'])
+  const offButton = cardNodes.find(node => node.type === 'button' && node.props.title === en['panel.turnOffAuto'])
+  assert.ok(moreButton !== undefined && offButton !== undefined, 'both choices are real buttons')
+  moreButton.props.onClick()
+  offButton.props.onClick()
+  assert.deepEqual({ more, off }, { more: 1, off: 1 })
+
+  const dock = internals.DockRow({
+    t,
+    locale: 'en',
+    zone: UTC,
+    item: exhaustedRecord,
+    busy: false,
+    confirming: false,
+    onContinueMore: () => { more += 1 },
+    onStopAuto: () => { off += 1 },
+  })
+  const dockNodes = nodesOf(dock)
+  assert.ok(dock.props.className.includes('dsm-dock-row-attention'), 'the strip gives the exhausted guard full contrast')
+  assert.ok(dockNodes.some(node => node.children?.includes?.('Auto-continue used 1/1 · needs attention')))
+  const dockMore = dockNodes.find(node => node.type === 'button' && node.children?.includes?.(en['dock.continueMore']))
+  const dockOff = dockNodes.find(node => node.type === 'button' && node.children?.includes?.(en['dock.turnOffAuto']))
+  dockMore.props.onClick()
+  dockOff.props.onClick()
+  assert.deepEqual({ more, off }, { more: 2, off: 2 })
+
+  const waiting = { ...exhaustedRecord, id: 'auto-waiting', autoContinue: { max: 2, attempts: 0, state: 'waiting', nextAttemptAt: '2026-11-15T07:00:15.000Z' } }
+  const waitingCard = nodesOf(internals.RecordCard({
+    t, model: internals.cardModel(waiting, UTC, null), busy: false, confirming: false,
+    onContinueMore: noop, onStopAuto: noop,
+  }))
+  assert.ok(waitingCard.some(node => node.children?.includes?.('Auto-continue 1/2 scheduled')))
+  assert.equal(waitingCard.some(node => node.props.title === en['panel.continueMore']), false,
+    'Continue once more appears only when the budget is exhausted')
+  assert.ok(waitingCard.some(node => node.props.title === en['panel.turnOffAuto']), 'an active guard can be turned off')
 })

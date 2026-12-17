@@ -22,6 +22,8 @@
 import { randomUUID } from 'node:crypto'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
 import {
+  AUTO_CONTINUE_MAX_CAP,
+  CONTINUE_PROMPT,
   COMPATIBLE_VERSIONS,
   DOMAIN_NAME,
   DOMAIN_VERSION,
@@ -30,9 +32,13 @@ import {
   MIN_LEAD_MS,
   NS,
   SENT_WINDOW_MS,
+  autoContinueRetryDelayMs,
+  autoContinueUnresolved,
   buildRrule,
+  earliestAutoContinue,
   earliestPending,
   historyTargets,
+  isAutoContinueFailure,
   isLate,
   nextUpdatedAt,
   parseRecord,
@@ -79,6 +85,10 @@ const CODES = {
   unknownReceipt: 'unknown-receipt',
   unknownFile: 'unknown-file',
   repeatUnavailable: 'repeat-unavailable',
+  notAuto: 'not-auto',
+  notExhausted: 'not-exhausted',
+  autoLimit: 'auto-limit',
+  notActive: 'not-active',
   notPending: 'not-pending',
   notFound: 'not-found',
   conflict: 'conflict',
@@ -281,6 +291,7 @@ function shortId(sessionId) {
  */
 function listedInTab(record, nowMs) {
   if (record.status === 'pending' || record.status === 'sending' || record.status === 'failed') return true
+  if (autoContinueUnresolved(record)) return true
   if (record.status !== 'sent' && record.status !== 'cancelled') return false
   const settledMs = Date.parse(record.sentAt ?? record.updatedAt)
   return Number.isFinite(settledMs) && nowMs - settledMs <= SENT_WINDOW_MS
@@ -311,6 +322,15 @@ class Scheduler {
     this.schedule = undefined
     /** Uploaded-but-unclaimed files, oldest first. */
     this.staged = new Map()
+    /**
+     * Prompts this process is watching for a turn boundary.
+     * `byRequest` resolves the inbox claim to its record; `byTurn` resolves
+     * the later turn ending to the same watch. Both live only in memory: a
+     * restart cannot reconstruct which already-running turn belonged to which
+     * record, so recovery marks those guards for attention instead of guessing.
+     */
+    this.byRequest = new Map()
+    this.byTurn = new Map()
   }
 
   /** Open the durable domain once and prune expired records on first use. */
@@ -318,6 +338,11 @@ class Scheduler {
     if (this.opening === undefined) {
       this.opening = this.ctx.storageDomain.open(domain).then(async (openedDomain) => {
         const handle = { domain: openedDomain, table: openedDomain.table('messages') }
+        try {
+          await this.recoverInterruptedAuto(handle.table)
+        } catch (error) {
+          this.ctx.logger?.warn?.('dsh-scheduled-message: recovering interrupted auto-continue failed: ' + messageOf(error))
+        }
         try {
           await this.prune(handle.table)
         } catch (error) {
@@ -347,6 +372,230 @@ class Scheduler {
   async prune(table) {
     const ids = pruneTargets([...table.entries()].map(([, record]) => record), Date.now())
     for (const id of ids) await table.delete(id)
+  }
+
+  /**
+   * Make crash-left guards honest on the first open.
+   *
+   * A pending or failed delivery still owns a prompt the Scheduler will send,
+   * so its guard stays armed. `waiting` guards keep their stored instant and
+   * resume through the ordinary timer. But an already accepted turn left in
+   * `armed` or `sending` has no in-memory turn binding after a restart: the
+   * record is parked as stopped with a reason instead of guessing whether a
+   * turn is still running or replying twice. The user sees it in Accepted
+   * history and can send a fresh message in the conversation.
+   * @param table - the message table as it was loaded.
+   */
+  async recoverInterruptedAuto(table) {
+    for (const [id, record] of table.entries()) {
+      const auto = record.autoContinue
+      if (record.status !== 'sent' || auto === undefined) continue
+      if (auto.state !== 'armed' && auto.state !== 'sending') continue
+      const { nextAttemptAt: _next, ...rest } = auto
+      const parked = parseRecord({
+        ...record,
+        autoContinue: { ...rest, state: 'stopped', detail: 'interrupted by a host restart' },
+        updatedAt: nextUpdatedAt(record.updatedAt, Date.now()),
+      })
+      await table.put(id, parked)
+    }
+  }
+
+  /** The key a turn-scoped watch is stored under. */
+  turnKey(sessionId, turn) {
+    return sessionId + '\u0000' + String(turn)
+  }
+
+  /**
+   * Start watching one prompt for the turn that claims it.
+   * @param record - record carrying the guard.
+   * @param requestId - prompt request id, also the durable message's rpcId.
+   * @param kind - `original` for the scheduled message, `auto` for a continuation.
+   * @param attempt - continuation number for an auto prompt, undefined for the original.
+   * @returns the watch, or undefined when the record names no conversation.
+   */
+  addWatch(record, requestId, kind, attempt) {
+    const previous = this.byRequest.get(requestId)
+    if (previous !== undefined) this.dropWatch(previous)
+    const sessionId = resolveSessionId(record)
+    if (sessionId === undefined) return undefined
+    const watch = { recordId: record.id, requestId, sessionId, kind, attempt, turn: undefined }
+    this.byRequest.set(requestId, watch)
+    return watch
+  }
+
+  /** Forget one watch from both indexes. */
+  dropWatch(watch) {
+    if (watch === undefined) return
+    if (this.byRequest.get(watch.requestId) === watch) this.byRequest.delete(watch.requestId)
+    if (watch.turn !== undefined) {
+      const key = this.turnKey(watch.sessionId, watch.turn)
+      if (this.byTurn.get(key) === watch) this.byTurn.delete(key)
+    }
+  }
+
+  /** Forget every watch belonging to one record. */
+  dropWatchesForRecord(recordId) {
+    for (const watch of [...this.byRequest.values(), ...this.byTurn.values()]) {
+      if (watch.recordId === recordId) this.dropWatch(watch)
+    }
+  }
+
+  /**
+   * Bind a claimed inbox message to the turn that will carry it.
+   * The inbox emits this with the message and the turn number before any step
+   * starts, so the later `turn/end` can be attributed without reading history.
+   * @param payload - `agent/inbox/claimed` payload.
+   */
+  observeClaimed(payload) {
+    const sessionId = payload?.agent?.session?.id ?? payload?.agent?.id
+    if (typeof sessionId !== 'string') return
+    const message = payload?.message
+    const rpcId = typeof message?.source?.rpcId === 'string' ? message.source.rpcId : undefined
+    const watch = rpcId === undefined ? undefined : this.byRequest.get(rpcId)
+    if (watch !== undefined && watch.sessionId === sessionId && Number.isInteger(payload?.turn)) {
+      this.byRequest.delete(watch.requestId)
+      watch.turn = payload.turn
+      this.byTurn.set(this.turnKey(sessionId, payload.turn), watch)
+    }
+    // Real user input (or DSH's own continuation) supersedes a queue of
+    // automatic retries in this conversation: the user has taken over, or a
+    // newer message now owns its next turn.
+    const kind = message?.source?.kind
+    if (kind === 'user' || kind === 'retry' || kind === 'session-auto-resume' || kind === 'goal') {
+      void this.exclusive(() => this.cancelWaiting(sessionId, 'another message entered the conversation'))
+    }
+  }
+
+  /**
+   * Stop a guard whose queued prompt the user removed before it ran.
+   * @param payload - `agent/inbox/discarded` payload.
+   */
+  observeDiscarded(payload) {
+    const rpcId = typeof payload?.message?.source?.rpcId === 'string' ? payload.message.source.rpcId : undefined
+    if (rpcId === undefined) return
+    const watch = this.byRequest.get(rpcId)
+    if (watch === undefined) return
+    this.dropWatch(watch)
+    void this.exclusive(async () => {
+      const table = await this.table()
+      const record = table.get(watch.recordId)
+      const auto = record?.autoContinue
+      if (record === undefined || auto === undefined) return
+      const current = watch.kind === 'original'
+        ? auto.state === 'armed'
+        : auto.state === 'sending' && auto.attempts === watch.attempt
+      if (!current) return
+      const { nextAttemptAt: _next, ...rest } = auto
+      const stopped = parseRecord({
+        ...record,
+        autoContinue: {
+          ...rest,
+          state: 'stopped',
+          detail: watch.kind === 'original'
+            ? 'the scheduled prompt was removed from the queue'
+            : 'the continuation prompt was removed from the queue',
+        },
+        updatedAt: nextUpdatedAt(record.updatedAt, Date.now()),
+      })
+      await table.put(record.id, stopped)
+      await this.rearm()
+    }).catch((error) => {
+      this.ctx.logger?.warn?.('dsh-scheduled-message: recording a removed prompt failed: ' + messageOf(error))
+    })
+  }
+
+  /**
+   * Route one committed session event to the guard watching its turn.
+   * @param session - the live Session the event belongs to.
+   * @param event - the committed event.
+   */
+  observeSessionEvent(session, event) {
+    if (event?.type !== 'turn/end') return
+    const sessionId = session?.id
+    const turn = event.data?.turn
+    const key = this.turnKey(sessionId, turn)
+    const watch = this.byTurn.get(key)
+    if (watch === undefined) return
+    this.byTurn.delete(key)
+    void this.exclusive(() => this.applyTurnOutcome(watch, event.data.reason)).catch((error) => {
+      this.ctx.logger?.warn?.('dsh-scheduled-message: recording auto-continue outcome failed: ' + messageOf(error))
+    })
+  }
+
+  /**
+   * Apply one guarded turn's durable ending to its record.
+   * @param watch - the watch bound to this turn.
+   * @param reason - the turn's durable end reason.
+   */
+  async applyTurnOutcome(watch, reason) {
+    const table = await this.table()
+    const record = table.get(watch.recordId)
+    const auto = record?.autoContinue
+    if (record === undefined || auto === undefined || auto.state === 'stopped') return
+    const current = watch.kind === 'original'
+      ? auto.state === 'armed'
+      : auto.state === 'sending' && auto.attempts === watch.attempt
+    if (!current) return
+    const now = Date.now()
+    const { nextAttemptAt: _next, failureCode: _code, detail: _detail, ...base } = auto
+    let next
+    if (reason?.kind === 'error') {
+      const code = typeof reason.error?.code === 'string' ? reason.error.code : 'UNKNOWN'
+      const detail = (code + ': ' + String(reason.error?.message ?? 'model request failed')).slice(0, MAX_ERROR_CHARS)
+      if (isAutoContinueFailure(code)) {
+        if (auto.attempts < auto.max) {
+          next = {
+            ...base,
+            state: 'waiting',
+            nextAttemptAt: new Date(now + autoContinueRetryDelayMs(auto.attempts)).toISOString(),
+            failureCode: code,
+            detail,
+          }
+        } else {
+          next = { ...base, state: 'exhausted', failureCode: code, detail }
+        }
+      } else {
+        next = { ...base, state: 'stopped', failureCode: code, detail }
+      }
+    } else if (reason?.kind === 'completed') {
+      next = { ...base, state: 'done' }
+    } else {
+      const detail = reason?.kind === 'aborted'
+        ? 'turn stopped: ' + String(reason.reason?.kind ?? 'unknown')
+        : 'turn ended: ' + String(reason?.kind ?? 'unknown')
+      next = { ...base, state: 'stopped', detail }
+    }
+    const updated = parseRecord({
+      ...record,
+      autoContinue: next,
+      updatedAt: nextUpdatedAt(record.updatedAt, now),
+    })
+    await table.put(record.id, updated)
+    await this.rearm()
+  }
+
+  /**
+   * Stop every waiting guard in one conversation.
+   * @param sessionId - conversation that received newer input.
+   * @param detail - why the pending continuations were cancelled.
+   */
+  async cancelWaiting(sessionId, detail) {
+    const table = await this.table()
+    let changed = false
+    for (const [id, record] of table.entries()) {
+      if (record.status !== 'sent' || record.autoContinue?.state !== 'waiting') continue
+      if (resolveSessionId(record) !== sessionId) continue
+      const { nextAttemptAt: _next, ...rest } = record.autoContinue
+      const stopped = parseRecord({
+        ...record,
+        autoContinue: { ...rest, state: 'stopped', detail },
+        updatedAt: nextUpdatedAt(record.updatedAt, Date.now()),
+      })
+      await table.put(id, stopped)
+      changed = true
+    }
+    if (changed) await this.rearm()
   }
 
   /**
@@ -504,9 +753,14 @@ class Scheduler {
     // Arming is best-effort: a re-arm failure must never fail the request that
     // triggered it, because the record it belongs to is already durable.
     try {
-      const next = earliestPending(await this.records())
-      if (seq !== this.armSeq || this.stopping || next === undefined) return
-      const delay = timerDelay(Date.parse(next.dueAt), Date.now())
+      const records = await this.records()
+      const nextDelivery = earliestPending(records)
+      const nextAuto = earliestAutoContinue(records)
+      const deliveryMs = nextDelivery === undefined ? Number.POSITIVE_INFINITY : Date.parse(nextDelivery.dueAt)
+      const autoMs = nextAuto === undefined ? Number.POSITIVE_INFINITY : Date.parse(nextAuto.autoContinue.nextAttemptAt)
+      const nextMs = Math.min(deliveryMs, autoMs)
+      if (seq !== this.armSeq || this.stopping || !Number.isFinite(nextMs)) return
+      const delay = timerDelay(nextMs, Date.now())
       this.timer = this.ctx.timer.timeout(() => {
         this.timer = undefined
         void this.pump()
@@ -541,6 +795,16 @@ class Scheduler {
     for (const record of due) {
       if (this.stopping) return
       await this.deliver(record.id)
+    }
+    const nowAuto = Date.now()
+    const autoDue = (await this.records())
+      .filter((record) => record.status === 'sent'
+        && record.autoContinue?.state === 'waiting'
+        && Date.parse(record.autoContinue.nextAttemptAt) <= nowAuto)
+      .sort((left, right) => Date.parse(left.autoContinue.nextAttemptAt) - Date.parse(right.autoContinue.nextAttemptAt))
+    for (const record of autoDue) {
+      if (this.stopping) return
+      await this.sendAutoContinue(record.id)
     }
     await this.prune(await this.table())
     await this.rearm()
@@ -635,10 +899,14 @@ class Scheduler {
     await table.put(id, sending)
     const signal = AbortSignal.timeout(DELIVERY_TIMEOUT_MS)
     let current = sending
+    let watch
     try {
       current = await this.ensureSession(sending, table)
       await this.assertReachable(current)
       const content = await this.content(current, signal)
+      if (current.autoContinue?.state === 'armed') {
+        watch = this.addWatch(current, 'dsm-' + current.id, 'original', undefined)
+      }
       await this.ctx.sessionController.prompt({
         requestId: 'dsm-' + current.id,
         sessionId: resolveSessionId(current),
@@ -646,6 +914,13 @@ class Scheduler {
         content,
         clientTimeZone: current.timeZone,
       }, signal)
+      // A freshly accepted scheduled message is newer input for the
+      // conversation. Cancel guards that were waiting to retry an older task
+      // before this delivery pass can advance to them.
+      const deliveredSession = resolveSessionId(current)
+      if (deliveredSession !== undefined) {
+        await this.cancelWaiting(deliveredSession, 'another message entered the conversation')
+      }
       const settledMs = Date.now()
       // DSH accepts the prompt into the conversation's queue and reports nothing
       // about when the turn starts or finishes, so `sent` records acceptance —
@@ -661,6 +936,7 @@ class Scheduler {
       await table.put(id, sent)
       return sent
     } catch (error) {
+      if (watch !== undefined) this.dropWatch(watch)
       const failed = parseRecord({
         ...current,
         status: 'failed',
@@ -672,6 +948,71 @@ class Scheduler {
       return failed
     } finally {
       void this.rearm()
+    }
+  }
+
+  /**
+   * Send one due automatic continuation and watch the turn it opens.
+   *
+   * The attempt is reserved durably before the prompt is issued, and the
+   * request id names that attempt, so a retry of this call cannot create a
+   * second copy. Acceptance only queues the prompt; the guard stays `sending`
+   * until the watched turn's durable ending arrives.
+   * @param id - record id.
+   * @returns the updated record, or undefined when it no longer exists.
+   */
+  async sendAutoContinue(id) {
+    const table = await this.table()
+    const record = table.get(id)
+    const auto = record?.autoContinue
+    if (record === undefined || auto === undefined) return undefined
+    if (record.status !== 'sent' || auto.state !== 'waiting' || auto.attempts >= auto.max) return record
+    const sessionId = resolveSessionId(record)
+    if (sessionId === undefined) return record
+    const now = Date.now()
+    const attempt = auto.attempts + 1
+    const requestId = 'dsm-auto-' + record.id + '-' + String(attempt)
+    const { nextAttemptAt: _next, ...rest } = auto
+    const sending = parseRecord({
+      ...record,
+      autoContinue: { ...rest, state: 'sending', attempts: attempt },
+      updatedAt: nextUpdatedAt(record.updatedAt, now),
+    })
+    await table.put(id, sending)
+    const watch = this.addWatch(sending, requestId, 'auto', attempt)
+    const signal = AbortSignal.timeout(DELIVERY_TIMEOUT_MS)
+    try {
+      await this.ctx.sessionController.prompt({
+        requestId,
+        sessionId,
+        mode: 'queue',
+        content: [{ type: 'text', text: CONTINUE_PROMPT }],
+        clientTimeZone: sending.timeZone,
+      }, signal)
+      return sending
+    } catch (error) {
+      if (watch !== undefined) this.dropWatch(watch)
+      const failedAt = Date.now()
+      const detail = describeError(error)
+      let next
+      if (attempt < sending.autoContinue.max) {
+        next = {
+          ...sending.autoContinue,
+          state: 'waiting',
+          nextAttemptAt: new Date(failedAt + autoContinueRetryDelayMs(attempt)).toISOString(),
+          detail,
+        }
+      } else {
+        next = { ...sending.autoContinue, state: 'exhausted', detail }
+      }
+      const failed = parseRecord({
+        ...sending,
+        autoContinue: next,
+        updatedAt: nextUpdatedAt(sending.updatedAt, failedAt),
+      })
+      await table.put(id, failed)
+      this.ctx.logger?.warn?.('dsh-scheduled-message: automatic continuation of ' + id + ' failed: ' + detail)
+      return failed
     }
   }
 
@@ -693,6 +1034,9 @@ class Scheduler {
       createdAt: nowIso,
       updatedAt: nowIso,
       status: 'pending',
+      ...(validated.autoContinue === null || validated.autoContinue === undefined
+        ? {}
+        : { autoContinue: { max: validated.autoContinue, attempts: 0, state: 'armed' } }),
     })
     await table.put(record.id, record)
     return record
@@ -729,6 +1073,7 @@ function publicRecord(record, targetLabel) {
     ...(record.sentAt === undefined ? {} : { sentAt: record.sentAt }),
     ...(record.late === undefined ? {} : { late: record.late }),
     ...(record.error === undefined ? {} : { error: record.error }),
+    ...(record.autoContinue === undefined ? {} : { autoContinue: { ...record.autoContinue } }),
     ...(targetLabel === undefined ? {} : { targetLabel }),
   }
 }
@@ -747,6 +1092,7 @@ async function settleMutation(scheduler, id, change) {
     const patch = change(record)
     if (patch === null) return jsonError(CODES.notPending, 'That message is no longer waiting to be sent.')
     const next = parseRecord({ ...record, ...patch, updatedAt: nextUpdatedAt(record.updatedAt, Date.now()) })
+    if (next.status === 'cancelled') scheduler.dropWatchesForRecord(id)
     await table.put(id, next)
     await scheduler.rearm()
     return jsonOk({ message: publicRecord(next) })
@@ -965,6 +1311,7 @@ async function handleList(scheduler, request) {
   const items = (await scheduler.records())
     .filter((record) => resolveSessionId(record) === sessionId)
     .filter((record) => record.status === 'pending' || record.status === 'failed' || record.status === 'sending'
+      || autoContinueUnresolved(record)
       || (record.status === 'sent' && now - Date.parse(record.sentAt ?? record.updatedAt) <= SENT_WINDOW_MS))
     .sort((left, right) => Date.parse(left.dueAt) - Date.parse(right.dueAt))
   return jsonOk({ items: items.map(record => publicRecord(record)), now })
@@ -1003,6 +1350,87 @@ async function handleGet(scheduler, request) {
   if (record === undefined) return jsonError(CODES.notFound, 'That scheduled message no longer exists.')
   const labels = await scheduler.labels([record])
   return jsonOk({ message: publicRecord(record, labels[0]), now: Date.now() })
+}
+
+/**
+ * Give one exhausted guard a fresh single-attempt budget and make it due now.
+ *
+ * The user makes this choice explicitly after seeing that the previous budget
+ * ran out, so the next continuation is scheduled without another backoff wait.
+ * @param scheduler - owning store.
+ * @param request - inbound request carrying `{ id }`.
+ */
+async function handleContinueMore(scheduler, request) {
+  const body = await readJsonBody(request, 4096)
+  if (body.ok !== true || typeof body.value?.id !== 'string' || body.value.id.length === 0) {
+    return jsonError(CODES.invalidRequest, 'A record id is required.')
+  }
+  return await scheduler.exclusive(async () => {
+    const table = await scheduler.table()
+    const record = table.get(body.value.id)
+    if (record === undefined) return jsonError(CODES.notFound, 'That scheduled message no longer exists.')
+    const auto = record.autoContinue
+    if (auto === undefined) {
+      return jsonError(CODES.notAuto, 'This message does not have auto-continue enabled.')
+    }
+    if (record.status !== 'sent' || auto.state !== 'exhausted') {
+      return jsonError(CODES.notExhausted, 'Auto-continue is not waiting for your decision.')
+    }
+    if (auto.max >= AUTO_CONTINUE_MAX_CAP) {
+      return jsonError(CODES.autoLimit, 'Auto-continue has reached its limit for this message.')
+    }
+    const now = Date.now()
+    const next = parseRecord({
+      ...record,
+      autoContinue: {
+        ...auto,
+        max: auto.max + 1,
+        state: 'waiting',
+        nextAttemptAt: new Date(now).toISOString(),
+      },
+      updatedAt: nextUpdatedAt(record.updatedAt, now),
+    })
+    await table.put(record.id, next)
+    await scheduler.rearm()
+    return jsonOk({ message: publicRecord(next) })
+  })
+}
+
+/**
+ * Stop an active guard or dismiss an exhausted one.
+ *
+ * A turn already running is not cancelled: the conversation keeps its normal
+ * Stop control. This only removes the plugin's obligation to continue it.
+ * @param scheduler - owning store.
+ * @param request - inbound request carrying `{ id }`.
+ */
+async function handleAutoStop(scheduler, request) {
+  const body = await readJsonBody(request, 4096)
+  if (body.ok !== true || typeof body.value?.id !== 'string' || body.value.id.length === 0) {
+    return jsonError(CODES.invalidRequest, 'A record id is required.')
+  }
+  return await scheduler.exclusive(async () => {
+    const table = await scheduler.table()
+    const record = table.get(body.value.id)
+    if (record === undefined) return jsonError(CODES.notFound, 'That scheduled message no longer exists.')
+    const auto = record.autoContinue
+    if (auto === undefined) {
+      return jsonError(CODES.notAuto, 'This message does not have auto-continue enabled.')
+    }
+    const active = record.status === 'sent'
+      && (auto.state === 'armed' || auto.state === 'waiting' || auto.state === 'sending' || auto.state === 'exhausted')
+    if (!active) return jsonError(CODES.notActive, 'Auto-continue is not active for this message.')
+    scheduler.dropWatchesForRecord(record.id)
+    const { nextAttemptAt: _next, ...rest } = auto
+    const stopped = parseRecord({
+      ...record,
+      autoContinue: { ...rest, state: 'stopped', detail: 'stopped by user' },
+      updatedAt: nextUpdatedAt(record.updatedAt, Date.now()),
+    })
+    await table.put(record.id, stopped)
+    await scheduler.rearm()
+    return jsonOk({ message: publicRecord(stopped) })
+  })
 }
 
 /**
@@ -1080,6 +1508,10 @@ async function handleUpdate(scheduler, request) {
     if (changes.target !== undefined) {
       if (changes.target.kind === 'session') merged.sessionId = changes.target.sessionId
       else delete merged.sessionId
+    }
+    if (changes.autoContinue !== undefined) {
+      if (changes.autoContinue === null) delete merged.autoContinue
+      else merged.autoContinue = { max: changes.autoContinue, attempts: 0, state: 'armed' }
     }
 
     const checked = validateMerged(merged, scheduler.ctx.attachments?.imageLimits)
@@ -1264,7 +1696,7 @@ async function handleRepeating(scheduler) {
 }
 
 /**
- * Register the durable store, the fourteen HTTP routes and the delivery timer.
+ * Register the durable store, the sixteen HTTP routes, turn watchers and the timer.
  * @param ctx - Host plugin context.
  */
 export function apply(ctx) {
@@ -1402,7 +1834,9 @@ export function apply(ctx) {
           return jsonError(CODES.invalidRequest, 'A record id is required.')
         }
         return await settleMutation(scheduler, body.value.id, (record) => (
-          record.status === 'pending' || record.status === 'failed' ? { status: 'cancelled' } : null
+          record.status === 'pending' || record.status === 'failed'
+            ? { status: 'cancelled', autoContinue: null }
+            : null
         ))
       },
     }))
@@ -1483,8 +1917,40 @@ export function apply(ctx) {
       },
     }))
 
+    routes.push(mount({
+      path: ROUTE_PREFIX + '/continue-more',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => await handleContinueMore(scheduler, request),
+    }))
+
+    routes.push(mount({
+      path: ROUTE_PREFIX + '/auto-stop',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => await handleAutoStop(scheduler, request),
+    }))
+
     scope.effect(() => () => Promise.all(routes.map(remove => remove().catch(() => undefined))),
       'dsh-scheduled-message: remove the HTTP routes')
+
+    // DSH exposes no provider connectivity state to plugins, but the Agent
+    // loop publishes these three boundaries: a prompt is claimed for a turn,
+    // a queued prompt is removed, and the turn settles with a durable reason.
+    const listeners = []
+    const listen = (name, handler) => {
+      if (typeof scope.on !== 'function') return
+      const remove = scope.on(name, handler)
+      if (typeof remove === 'function') listeners.push(remove)
+    }
+    listen('agent/inbox/claimed', payload => scheduler.observeClaimed(payload))
+    listen('agent/inbox/discarded', payload => scheduler.observeDiscarded(payload))
+    listen('session/event', (session, event) => scheduler.observeSessionEvent(session, event))
+    scope.effect(() => () => {
+      for (const remove of listeners.splice(0)) remove()
+      scheduler.byRequest.clear()
+      scheduler.byTurn.clear()
+    }, 'dsh-scheduled-message: stop watching guarded turns')
 
     // Deliver whatever came due while DSH was closed, then arm the timer.
     void scheduler.rearm()

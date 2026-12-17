@@ -6,6 +6,7 @@ a remembered API. File and line references point at the shipped package sources 
 0.5.2 re-verified the plugin on `0.3.0-rc.1` with no code changes — see
 [§7.5](#75-re-verified-on-dsh-030-rc1-052). 0.5.1 did the same for `0.2.2-rc.5` — see
 [§7.4](#74-re-verified-on-dsh-022-rc5-051).
+0.6.0's auto-continue API evidence was read from the installed `0.3.0-rc.3` sources — see §10.
 
 - [1. Scope](#1-scope)
 - [2. Platform facts](#2-platform-facts)
@@ -16,6 +17,7 @@ a remembered API. File and line references point at the shipped package sources 
 - [7. Verification](#7-verification)
 - [8. Deviations from PLAN.md](#8-deviations-from-planmd)
 - [9. The Scheduled tab (v2, 0.3.0)](#9-v2)
+- [10. Auto-continue if AI disconnects (0.6.0)](#10-auto-continue)
 
 ---
 
@@ -29,7 +31,9 @@ becomes an Automation task, a strip that lists and manages scheduled records, a 
 English and Chinese copy, Host-side durable storage and delivery, and late/at-startup delivery.
 
 Out of scope, deliberately: attachments on repeating messages (the Automation service delivers text
-only), automatic retries, polling, and any change to the normal send path.
+only), automatic delivery retries, polling, and any change to the normal send path. The optional
+bounded continuation of a disconnected model turn arrived in 0.6.0 and is described in §10; it is
+not a retry of failed message delivery.
 
 <a id="2-platform-facts"></a>
 ## 2. Platform facts
@@ -713,3 +717,143 @@ against a real workspace list, and the phone layout on a real device.
   pruning, `/targets`, `/repeating` availability and filtering, `kind:'new'` delivery including the
   crash-after-creation cycle, and `/clear-history` deleting only the settled rows while a waiting
   message keeps its instant, a failed one keeps its Retry and a crash-left `sending` record survives.
+
+<a id="10-auto-continue"></a>
+## 10. Auto-continue if AI disconnects (0.6.0)
+
+### 10.1 Product shape
+
+One optional tick box in the create dialog and in the pending-record editor. Off is the absence of
+the field. Ticked, a select offers `Once` (1, the default initial value), 2, 3 or 5 automatic
+continuations; the Host also validates the same set. A record stores:
+
+```js
+autoContinue: {
+  max: 1,                 // 1..10; manual "Continue once more" raises it by one, capped at 10
+  attempts: 0,            // automatic continuations already reserved/sent
+  state: 'armed',         // armed | waiting | sending | done | exhausted | stopped
+  nextAttemptAt?: ISO,    // only while waiting
+  failureCode?: string,   // last model failure code, when relevant
+  detail?: string,        // clamped diagnostic (at most 500 chars)
+}
+```
+
+The field is optional and additive; `DOMAIN_VERSION` stays 2 and old records need no migration. A
+cancelled record drops the guard. Repeat + auto-continue is refused (`auto-continue-with-repeat`):
+Automation owns repeating delivery, so this plugin cannot see or guard those turns.
+
+The fixed prompt lives in `lib/core.js` as `CONTINUE_PROMPT`, is not localized and is sent verbatim
+with `type: 'text'`. The UI shows it in full before the user ticks the box. The default is not user
+editable in 0.6.0.
+
+### 10.2 API evidence in installed DSH 0.3.0-rc.3
+
+These are the shipped sources under `resources/app.asar`, package `dsh/node_modules/@deepseek-ai`:
+
+- `dsh-llm/src/retry-policy.ts:15-26` — default normal retry policy: five retries, 500 ms initial,
+  10 s maximum, 10 % jitter, eligible codes `EMPTY_RESPONSE`, `INVALID_TOOL_ARGUMENTS`, `RATE_LIMIT`,
+  `SERVER`, `TIMEOUT`, `TRANSPORT`. A provider profile can change this or choose `always`; in
+  `always` mode a request failure never ends the turn on its own, so this guard has nothing to act on.
+- `dsh-llm-retry/src/index.ts:121-253` — the mounted `llm-retry` executor runs on the
+  `agent/request-error` waterfall and re-runs the failed step in the same open turn. It does not add
+  a user message. Its README says each retry is another billed provider request.
+- `dsh-llm-deepseek/src/adapter.ts:70-93,151-190` and `src/translate.ts:180-192` — DeepSeek stream
+  idle watchdog maps to `TIMEOUT`; transport failures map to `TRANSPORT`; a stream ending before
+  `message_stop` maps to `STREAM_CLOSED`; an empty completion to `EMPTY_RESPONSE`. `translate.ts`
+  throws `STREAM_CLOSED`, which is a retry choice but not in the default normal retry set.
+- `dsh-llm-deepseek/src/transport.ts:34-54` — HTTP 5xx, `api_error`, `overloaded_error`, and an
+  in-band error without a status classify as `SERVER`; auth/quota/rate/context/invalid get their
+  own codes. `dsh-llm-deepseek/src/defaults.ts:6` — default stream idle timeout is 300,000 ms.
+- `dsh-agent-loop/src/agent.ts:385-414` — a failed step reaches the turn catch and closes with
+  `turn/end { reason: { kind: 'error', error: LlmFailure } }`; a normal finish closes `completed`;
+  cancellation closes `aborted`. `dsh-session/src/types.ts:201-233` lists the durable reason union.
+- `dsh-agent-loop/src/inbox.ts:201-206,310-315` — `agent/inbox/claimed` carries the `UserMessage`
+  and the exact `turn` it was claimed for; `agent/inbox/discarded` fires when a queued prompt is
+  removed. Both are dispatched through the agent event bus.
+- `dsh-api-session-controller/src/index.ts:282-305` and `src/commands.ts:346-411` — a non-empty
+  `prompt()` becomes `createUserMessage({ content, source })` with `source.kind = 'user'` and
+  `rpcId = requestId`, then `agent.followup(message)` in `queue` mode. Empty content is the separate
+  manual-retry path (`source.kind = 'retry'`). Acceptance means the prompt entered the inbox, not
+  that a turn ran or succeeded.
+- `dsh-api-session-controller/src/continuation.ts:9-49` — DSH already has a manual regeneration
+  eligibility projection: after admitted human/empty-retry input, the last request step failed
+  with one of seven codes, and the turn ended error. It sends no visible continuation text, so it
+  is not the same feature.
+- `dsh-session-auto-resume/README.md:12,51-53` — the optional official bundle continues only turns
+  left open/interrupted by a Host restart, and forgets a turn that ended completed, failed, blocked
+  or cancelled by the user. It does not cover a live turn whose provider retries were exhausted.
+
+### 10.3 Host state machine
+
+Detection is event-driven; there is no polling or provider connectivity probe.
+
+1. `deliver()` creates the original watch before `prompt()` when the record has an `armed` guard.
+   The watch is keyed by request id `dsm-<recordId>`, and later by `(sessionId, turn)` once
+   `agent/inbox/claimed` names the turn. Clearing the toast/cancelling the record drops the watch.
+2. `session/event` with `turn/end` finds the watch by `(sessionId, turn)`. Only a `kind:'error'`
+   ending with code in `TRANSPORT`, `TIMEOUT`, `STREAM_CLOSED`, `SERVER` is a disconnect. All other
+   errors — auth, quota, rate limit, invalid request, context overflow, unknown — are terminal for
+   this guard (`stopped`). `completed` → `done`; `max-tokens`, `blocked`, `aborted`,
+   `interrupted`, `forked` → `stopped`. No continuation is sent for those.
+3. A disconnect with `attempts < max` writes `waiting` and `nextAttemptAt = now + delay(attempts)`.
+   `AUTO_CONTINUE_DELAYS_MS = [15 s, 45 s, 2 min, 5 min, 10 min]`, the last value repeating for
+   long manual budgets. With `attempts === max` it writes `exhausted`, with no timer; the record
+   remains visible for **Continue once more** or **Turn off auto-continue**.
+4. The one `ctx.timer.timeout` in `Scheduler` is armed for the earlier of the next pending delivery
+   and the earliest `waiting` guard. `runDue()` delivers due scheduled messages, then processes due
+   guards in order. `sendAutoContinue()` reserves the attempt and request id
+   `dsm-auto-<recordId>-<attempt>` durably (`sending`, `attempts + 1`) before calling `prompt()`.
+   A rejected prompt consumes the reserved attempt; it retries on the next backoff if budget
+   remains, otherwise becomes `exhausted`, with the rejection detail shown.
+5. A newer claimed user message, manual retry, DSH auto-resume continuation or goal continuation in
+   the same conversation cancels other `waiting` guards there (`another message entered the
+   conversation`). A removed queued original/continuation prompt cancels its own watch
+   (`... removed from the queue`). While waiting, no prompt is queued, so cancellation costs no
+   model turn.
+
+`autoContinueUnresolved(record)` is true for a delivered (`sent`) record in `armed`, `waiting`,
+`sending` or `exhausted`. Those records:
+
+- always appear in `/list-all` and `/list` regardless of the 24 h Accepted window;
+- are excluded from `historyTargets` / `/clear-history` and from age pruning;
+- are grouped first under **Auto-continue** in the Scheduled tab;
+- never count as `finished` history until `done` or `stopped`.
+
+`POST /continue-more {id}` is accepted only for `exhausted`; it adds one to `max` (refused with
+`auto-limit` at 10), keeps `attempts`, sets `waiting` with `nextAttemptAt = now`, and re-arms the
+timer. `POST /auto-stop {id}` drops the watch and sets a delivered `armed`/`waiting`/`sending`/
+`exhausted` guard to `stopped`; it does not cancel an already-running model turn. The client maps
+`not-auto`, `not-exhausted`, `not-active`, `auto-limit`, `invalid-auto-continue` and
+`auto-continue-with-repeat` to localized errors. The Host owns 16 routes in total now.
+
+### 10.4 Deliberate limits
+
+- **Restart.** On the first open, `recoverInterruptedAuto()` parks a `sent` record left `armed`
+  (prompt accepted, never claimed in this process) or `sending` as `stopped` with detail
+  `interrupted by a host restart`. An in-memory `(sessionId, turn)` watch cannot be reconstructed
+  safely from durable data alone, and guessing could double-send after DSH's own auto-resume. A
+  `waiting` guard has no running turn: it keeps its durable `nextAttemptAt` and resumes through the
+  timer. `pending`/`failed` deliveries keep their guard for their eventual prompt.
+- **No literal disconnected flag.** `AgentStatus` is only `idle | running`; no provider connectivity
+  state is exposed. Browser `offline` is unrelated to the Host agent. Classification uses the
+  durable failure code, so a code such as `SERVER` or `TIMEOUT` may describe a brief outage or a
+  service problem; the bounded budget and required opt-in cover that uncertainty.
+- **Partial failed output is not replayed.** DSH records one `assistant/attempt` for a failed stream
+  and does not surface its partial text as a model message. The continuation is a fresh normal turn
+  with full retained history and completed tool results, which is why its prompt asks the model to
+  review what is done and not repeat it.
+- **UI refresh.** The client still has no interval polling. Returning focus/visibility, opening the
+  tab, or acting refreshes `/list-all`; an unattended tab does not mirror each background state
+  transition live.
+
+### 10.5 Tests
+
+`test/core.test.mjs` covers fixed copy/constants, create/update validation, schema normalization and
+rejections, failure classification, backoff, retention/history exclusion and the first group.
+`test/client.test.mjs` renders the shared `AutoContinueControl`, the Schedule dialog, the editor's
+draft diff, card and strip attention buttons, all guard states and dictionary parity.
+`test/support/host-smoke.mjs` drives the real Host module against an in-memory event bus: healthy
+completion, exact prompt and request id, waiting timer, one-attempt exhaustion, extra attempt via
+Continue once more, manual stop, auth termination, newer-input cancellation, removed queued prompt,
+prompt rejection, aged visibility, history protection. These pass under the stubbed storage domain;
+a live Desktop click-through and an authenticated real disconnect are still human checks.

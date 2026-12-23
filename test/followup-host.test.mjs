@@ -17,7 +17,9 @@ const PREFIX = '/api/dsh-scheduled-message'
 const FOLLOWUPS = {
   sources: PREFIX + '/followups/sources',
   create: PREFIX + '/followups/create',
+  update: PREFIX + '/followups/update',
   list: PREFIX + '/followups/list',
+  thumb: PREFIX + '/followups/thumb',
   cancel: PREFIX + '/followups/cancel',
   retry: PREFIX + '/followups/retry',
   dismiss: PREFIX + '/followups/dismiss',
@@ -30,6 +32,16 @@ const clock = { now: Date.parse('2026-12-22T12:00:00.000Z') }
 
 async function flush(rounds = 16) {
   for (let i = 0; i < rounds; i += 1) await new Promise(resolve => realSetImmediate(resolve))
+}
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
 }
 
 function createWorld(options = {}) {
@@ -78,6 +90,8 @@ function createWorld(options = {}) {
     uploads: [],
     resolveCalls: [],
     saveImagesCalls: 0,
+    saveImagesHook: undefined,
+    beforeUpdate: undefined,
   }
 
   function addSession(input) {
@@ -354,6 +368,7 @@ function createWorld(options = {}) {
   const attachments = {
     async saveImages(inputs) {
       world.saveImagesCalls += 1
+      if (typeof world.saveImagesHook === 'function') await world.saveImagesHook(inputs)
       return inputs.map(input => {
         imageSeq += 1
         const ref = { attachmentId: 'img-' + imageSeq, mediaType: input.mediaType, bytes: input.data.byteLength, ...(input.name === undefined ? {} : { name: input.name }) }
@@ -403,7 +418,11 @@ function createWorld(options = {}) {
     },
   }
 
-  const storageDomain = createStorageDomainStub()
+  const storageDomain = createStorageDomainStub(undefined, {
+    beforeUpdate: async (event) => {
+      if (typeof world.beforeUpdate === 'function') await world.beforeUpdate(event)
+    },
+  })
   const workspaceRegistry = {
     list: () => workspaces,
     get: id => workspaces.find(workspace => workspace.id === id),
@@ -532,6 +551,16 @@ async function storedRows(harness) {
   const domain = harness.storageDomain.opened.find(entry => entry.spec.name === 'dsh_scheduled_message_followups')
   assert.ok(domain !== undefined, 'follow-up domain opened')
   return [...domain.table('followups').entries()].map(([, record]) => record)
+}
+
+async function postResponse(harness, path, body) {
+  const route = harness.routes.get(path)
+  const response = await route.fetch(new Request('http://127.0.0.1' + path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  }))
+  return { status: response.status, body: await response.json() }
 }
 
 test('follow-up Host smoke: passive sources, quiet window, gates, delivery and recovery', async () => {
@@ -1260,6 +1289,369 @@ test('follow-up Host smoke: passive sources, quiet window, gates, delivery and r
       assert.equal(expired.ok, false)
       assert.equal(expired.error.code, 'unknown-file')
       await hFile.dispose()
+    }
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('waiting follow-up edit updates in place and delivery uses the edited text, destination and attachments', async () => {
+  try {
+    clock.now = Date.parse('2026-12-22T12:00:00.000Z')
+    const h = await boot()
+    try {
+      h.world.addCompleted('src-fix', 'Done and verified.')
+      const upload = async (name, text) => {
+        const envelope = await h.call(h.routes.get(PREFIX + '/upload'), {
+          query: '?name=' + encodeURIComponent(name),
+          raw: new TextEncoder().encode(text),
+        })
+        assert.equal(envelope.ok, true)
+        return envelope.value.fileId
+      }
+      const oldFileA = await upload('old-a.txt', 'old-a-bytes')
+      const oldFileB = await upload('old-b.txt', 'old-b-bytes')
+      const createPayload = createBody({
+        text: 'Original wording.',
+        images: [{ mediaType: 'image/png', data: Buffer.from('old-image-bytes').toString('base64'), name: 'old.png' }],
+        fileIds: [oldFileA, oldFileB],
+      })
+      const created = await h.post(FOLLOWUPS.create, createPayload)
+      assert.equal(created.ok, true, JSON.stringify(created))
+      const initialRow = created.value.followup
+      const id = initialRow.id
+      const initialRecord = (await storedRows(h)).find(row => row.id === id)
+      assert.equal(initialRecord.images.length, 1)
+      assert.equal(initialRecord.files.length, 2)
+      assert.equal(h.world.creates.length, 0, 'create alone does not start a session')
+
+      await h.advance(1000)
+      const newFileId = await upload('new.txt', 'new-file-bytes')
+      const newImageData = Buffer.from('new-image-bytes').toString('base64')
+      const edited = await h.post(FOLLOWUPS.update, {
+        id,
+        updatedAt: initialRow.updatedAt,
+        text: '  Edited wording.  ',
+        targetWorkspaceId: 'ws-docs',
+        addImages: [{ mediaType: 'image/png', data: newImageData, name: 'new.png' }],
+        addFileIds: [newFileId, oldFileB],
+        removeAttachmentIds: [initialRecord.images[0].attachmentId, oldFileA],
+      })
+      assert.equal(edited.ok, true, JSON.stringify(edited))
+      const row = edited.value.followup
+      assert.equal(row.id, id)
+      assert.equal(row.status, 'waiting')
+      assert.equal(row.text, 'Edited wording.')
+      assert.equal(row.targetWorkspaceId, 'ws-docs')
+      assert.equal(row.sourceSessionId, 'src-fix')
+      assert.equal(row.attempts, 0)
+      assert.ok(Date.parse(row.updatedAt) > Date.parse(initialRow.updatedAt), 'edit advances updatedAt')
+      assert.equal(row.images.length, 1)
+      assert.equal(row.images[0].name, 'new.png')
+      assert.notEqual(row.images[0].attachmentId, initialRecord.images[0].attachmentId)
+      assert.deepEqual(row.files.map(file => file.attachmentId), [oldFileB, row.files[1].attachmentId])
+      assert.equal(row.files[0].name, 'old-b.txt')
+      assert.equal(row.files[0].bytes, initialRecord.files[1].bytes)
+      assert.equal(row.files[1].name, 'new.txt')
+
+      const stored = (await storedRows(h)).find(record => record.id === id)
+      assert.equal(stored.text, 'Edited wording.')
+      assert.equal(stored.targetWorkspaceId, 'ws-docs')
+      assert.equal(stored.updatedAt, row.updatedAt)
+      for (const key of [
+        'id', 'submissionDigest', 'executionId', 'proposedSessionId', 'sourceSessionId',
+        'timeZone', 'status', 'createdAt', 'attempts',
+      ]) {
+        assert.equal(stored[key], initialRecord[key], key + ' stayed unchanged')
+      }
+      assert.equal(stored.images.length, 1)
+      assert.equal(stored.files.length, 2)
+      assert.equal(stored.files.filter(file => file.attachmentId === oldFileB).length, 1,
+        'adding an id already on the record reuses it instead of duplicating the ref')
+      assert.equal(h.world.imageBytes.has(initialRecord.images[0].attachmentId), true,
+        'removing a ref does not delete stored image bytes')
+      assert.equal(h.world.fileBytes.has(oldFileA), true, 'removing a ref does not delete stored file bytes')
+      assert.equal(h.world.creates.length, 0, 'editing never creates or starts a session')
+      assert.equal(h.world.prompts.length, 0)
+
+      const replay = await h.post(FOLLOWUPS.create, createPayload)
+      assert.equal(replay.ok, true, JSON.stringify(replay))
+      assert.equal(replay.value.replayed, true)
+      assert.equal(replay.value.followup.id, id, 'original create replay returns the same record')
+      assert.equal(replay.value.followup.text, 'Edited wording.', 'replay returns the current edited record')
+      assert.equal(replay.value.followup.targetWorkspaceId, 'ws-docs')
+      assert.equal(replay.value.followup.updatedAt, row.updatedAt)
+
+      // The edit did not re-arm the quiet timer: the original deadline still holds.
+      await h.advance(1999)
+      assert.equal(h.world.creates.length, 0, 'no early delivery before the original deadline')
+      await h.advance(1)
+      assert.equal(h.world.creates.length, 1, 'exactly one new session is created at the original deadline')
+      assert.equal(h.world.prompts.length, 1)
+      assert.equal(h.world.prompts[0].content[0].text, 'Edited wording.')
+      const imageParts = h.world.prompts[0].content.filter(part => part.type === 'image')
+      assert.equal(imageParts.length, 1, 'only the added image is delivered; the removed image is gone')
+      assert.equal(imageParts[0].data, newImageData)
+      assert.equal(imageParts[0].name, 'new.png')
+      const fileParts = h.world.prompts[0].content.filter(part => part.type === 'file')
+      assert.equal(fileParts.length, 2, 'the reused file and the newly staged file are delivered')
+      const deliveredNames = fileParts.map(part => h.world.stagedUploads.get(part.receiptId)?.attachment?.name)
+      assert.deepEqual(deliveredNames, ['old-b.txt', 'new.txt'])
+      assert.equal(h.world.creates[0].workspaceId, 'ws-docs', 'delivery uses the edited destination workspace')
+      const delivered = (await storedRows(h)).find(record => record.id === id)
+      assert.equal(delivered.status, 'started')
+      assert.equal(delivered.executionId, initialRecord.executionId)
+      assert.equal(delivered.attempts, 1)
+    } finally {
+      await h.dispose()
+    }
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('follow-up edit validates the merged record, refuses stale or non-waiting rows, and leaves them untouched', async () => {
+  try {
+    clock.now = Date.parse('2026-12-22T12:00:00.000Z')
+    const h = await boot()
+    try {
+      h.world.addCompleted('src-fix', 'Done and verified.')
+      const created = await h.post(FOLLOWUPS.create, createBody({ text: 'Original wording.' }))
+      assert.equal(created.ok, true)
+      const row = created.value.followup
+      const id = row.id
+      const before = (await storedRows(h)).find(record => record.id === id)
+
+      const invalidCases = [
+        [{ id, updatedAt: row.updatedAt, extra: 'nope', text: 'x' }, 'invalid-request'],
+        [{ id, updatedAt: row.updatedAt, text: 42 }, 'invalid-text'],
+        [{ id, updatedAt: row.updatedAt, text: 'a'.repeat(200_001) }, 'text-too-long'],
+        [{ id, updatedAt: row.updatedAt, addImages: [{ mediaType: 'image/png', data: '' }] }, 'invalid-images'],
+        [{ id, updatedAt: row.updatedAt, addFileIds: 'not-an-array' }, 'invalid-files'],
+        [{ id, updatedAt: row.updatedAt, removeAttachmentIds: [42] }, 'invalid-attachment-ids'],
+        [{ id, updatedAt: row.updatedAt, targetWorkspaceId: 'ws-missing' }, 'unknown-workspace'],
+        [{ id, updatedAt: row.updatedAt, text: '   ' }, 'empty'],
+        [{ id, updatedAt: row.updatedAt, addFileIds: ['stage-missing'] }, 'unknown-file'],
+        [{ id, updatedAt: row.updatedAt }, 'nothing-to-update'],
+      ]
+      for (const [body, code] of invalidCases) {
+        const response = await h.post(FOLLOWUPS.update, body)
+        assert.equal(response.ok, false, code)
+        assert.equal(response.error.code, code, JSON.stringify(body))
+      }
+      let unchanged = (await storedRows(h)).find(record => record.id === id)
+      assert.deepEqual(unchanged, before, 'rejected edits did not mutate the stored record')
+
+      const first = await h.post(FOLLOWUPS.update, { id, updatedAt: row.updatedAt, text: 'First edit.' })
+      assert.equal(first.ok, true)
+      const edited = first.value.followup
+      const staleResponse = await postResponse(h, FOLLOWUPS.update, {
+        id, updatedAt: row.updatedAt, text: 'Stale overwrite.',
+      })
+      assert.equal(staleResponse.status, 409)
+      assert.equal(staleResponse.body.ok, false)
+      assert.equal(staleResponse.body.error.code, 'conflict')
+      assert.equal(staleResponse.body.error.current.text, 'First edit.')
+      assert.equal(staleResponse.body.error.current.updatedAt, edited.updatedAt)
+      unchanged = (await storedRows(h)).find(record => record.id === id)
+      assert.equal(unchanged.text, 'First edit.')
+      assert.equal(unchanged.updatedAt, edited.updatedAt)
+
+      const cancelled = await h.post(FOLLOWUPS.cancel, { id, updatedAt: edited.updatedAt })
+      assert.equal(cancelled.ok, true)
+      assert.equal(cancelled.value.followup.status, 'cancelled')
+      const nonWaiting = await postResponse(h, FOLLOWUPS.update, {
+        id, updatedAt: cancelled.value.followup.updatedAt, text: 'Too late.',
+      })
+      assert.equal(nonWaiting.status, 409)
+      assert.equal(nonWaiting.body.error.code, 'not-waiting')
+      assert.equal(nonWaiting.body.error.current.status, 'cancelled')
+      assert.equal(nonWaiting.body.error.current.text, 'First edit.')
+      unchanged = (await storedRows(h)).find(record => record.id === id)
+      assert.equal(unchanged.status, 'cancelled')
+      assert.equal(unchanged.text, 'First edit.')
+
+      const missing = await postResponse(h, FOLLOWUPS.update, {
+        id: randomUUID(), updatedAt: row.updatedAt, text: 'No record.',
+      })
+      assert.equal(missing.status, 404)
+      assert.equal(missing.body.error.code, 'not-found')
+      assert.equal(h.world.creates.length, 0)
+      assert.equal(h.world.prompts.length, 0)
+    } finally {
+      await h.dispose()
+    }
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('follow-up edit and claim races: an edit before claim is delivered, and a winning claim refuses edits', async () => {
+  try {
+    clock.now = Date.parse('2026-12-22T12:00:00.000Z')
+    {
+      const h = await boot()
+      try {
+        h.world.addCompleted('src-fix', 'Done and verified.')
+        const created = await h.post(FOLLOWUPS.create, createBody({ text: 'Before edit.' }))
+        const row = created.value.followup
+        await h.advance(2999)
+        assert.equal(h.world.creates.length, 0)
+
+        const entered = deferred()
+        const release = deferred()
+        h.world.saveImagesHook = async () => {
+          entered.resolve()
+          await release.promise
+        }
+        const newImageData = Buffer.from('race-image').toString('base64')
+        const editPromise = h.post(FOLLOWUPS.update, {
+          id: row.id,
+          updatedAt: row.updatedAt,
+          text: 'Edited just before claim.',
+          addImages: [{ mediaType: 'image/png', data: newImageData, name: 'race.png' }],
+        })
+        await entered.promise
+        // The edit now holds the write chain while saving its image. Let the
+        // quiet timer fire so the claim queues behind the edit.
+        await h.advance(1)
+        release.resolve()
+        const edited = await editPromise
+        assert.equal(edited.ok, true, JSON.stringify(edited))
+        h.world.saveImagesHook = undefined
+        await h.flush(80)
+        await h.advance(0)
+        assert.equal(h.world.creates.length, 1, 'the queued claim sees the edited record and wins once')
+        assert.equal(h.world.prompts.length, 1)
+        assert.equal(h.world.prompts[0].content[0].text, 'Edited just before claim.')
+        assert.equal(h.world.prompts[0].content.find(part => part.type === 'image')?.data, newImageData)
+        const stored = (await storedRows(h)).find(record => record.id === row.id)
+        assert.equal(stored.status, 'started')
+        assert.equal(stored.text, 'Edited just before claim.')
+        assert.equal(stored.attempts, 1)
+      } finally {
+        await h.dispose()
+      }
+    }
+    {
+      clock.now = Date.parse('2026-12-22T12:00:00.000Z')
+      const h = await boot()
+      try {
+        h.world.addCompleted('src-fix', 'Done and verified.')
+        const created = await h.post(FOLLOWUPS.create, createBody({ text: 'Claimed first.' }))
+        const row = created.value.followup
+        await h.advance(3000)
+        assert.equal(h.world.creates.length, 1)
+        assert.equal(h.world.prompts.length, 1)
+        const afterClaim = (await storedRows(h)).find(record => record.id === row.id)
+        assert.equal(afterClaim.status, 'started')
+        const refused = await postResponse(h, FOLLOWUPS.update, {
+          id: row.id,
+          updatedAt: afterClaim.updatedAt,
+          text: 'Must not overwrite.',
+          targetWorkspaceId: 'ws-docs',
+        })
+        assert.equal(refused.status, 409)
+        assert.equal(refused.body.error.code, 'not-waiting')
+        assert.equal(refused.body.error.current.status, 'started')
+        assert.equal(refused.body.error.current.text, 'Claimed first.')
+        const stored = (await storedRows(h)).find(record => record.id === row.id)
+        assert.equal(stored.text, 'Claimed first.')
+        assert.equal(stored.targetWorkspaceId, 'ws-shop')
+        assert.equal(stored.status, 'started')
+        assert.equal(h.world.prompts[0].content[0].text, 'Claimed first.')
+        assert.equal(h.world.creates.length, 1)
+        assert.equal(h.world.prompts.length, 1)
+      } finally {
+        await h.dispose()
+      }
+    }
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('a claim conflict caused by a concurrent edit marks the root dirty and retries with the new version', async () => {
+  try {
+    clock.now = Date.parse('2026-12-22T12:00:00.000Z')
+    const h = await boot()
+    try {
+      h.world.addCompleted('src-fix', 'Done and verified.')
+      const created = await h.post(FOLLOWUPS.create, createBody({ text: 'Before the external edit.' }))
+      const row = created.value.followup
+      let injected = false
+      h.world.beforeUpdate = async ({ specName, key, map }) => {
+        if (injected || specName !== 'dsh_scheduled_message_followups' || key !== row.id) return
+        const raw = map.get(key)
+        if (raw?.status !== 'waiting') return
+        injected = true
+        map.set(key, {
+          ...raw,
+          text: 'External edit during claim.',
+          updatedAt: new Date(Date.parse(raw.updatedAt) + 1000).toISOString(),
+        })
+      }
+      await h.advance(3000)
+      assert.equal(injected, true, 'the claim hit a changed version')
+      assert.equal(h.world.creates.length, 0, 'the conflicting claim did not create a session')
+      assert.equal(h.world.prompts.length, 0)
+      const waiting = (await storedRows(h)).find(record => record.id === row.id)
+      assert.equal(waiting.status, 'waiting')
+      assert.equal(waiting.text, 'External edit during claim.')
+
+      h.world.beforeUpdate = undefined
+      await h.advance(3000)
+      assert.equal(h.world.creates.length, 1, 'the root was rechecked and claimed the new version')
+      assert.equal(h.world.prompts.length, 1)
+      assert.equal(h.world.prompts[0].content[0].text, 'External edit during claim.')
+    } finally {
+      await h.dispose()
+    }
+  } finally {
+    Date.now = realNow
+  }
+})
+
+test('follow-up thumbnail serves only images attached to that follow-up with private caching', async () => {
+  try {
+    clock.now = Date.parse('2026-12-22T12:00:00.000Z')
+    const h = await boot()
+    try {
+      h.world.addCompleted('src-fix', 'Done.')
+      const data = Buffer.from('old-image-bytes').toString('base64')
+      const created = await h.post(FOLLOWUPS.create, createBody({ images: [{ mediaType: 'image/png', data }] }))
+      assert.equal(created.ok, true)
+      const row = created.value.followup
+      const imageId = row.images[0].attachmentId
+      const route = h.routes.get(FOLLOWUPS.thumb)
+      const getThumb = query => route.fetch(new Request('http://127.0.0.1' + FOLLOWUPS.thumb + query))
+
+      const ok = await getThumb('?id=' + encodeURIComponent(row.id) + '&attachmentId=' + encodeURIComponent(imageId))
+      assert.equal(ok.status, 200)
+      assert.equal(ok.headers.get('content-type'), 'image/png')
+      assert.equal(ok.headers.get('cache-control'), 'private, max-age=3600')
+      assert.equal(Buffer.from(await ok.arrayBuffer()).toString(), 'old-image-bytes')
+
+      const missing = await getThumb('?id=' + encodeURIComponent(row.id) + '&attachmentId=not-attached')
+      assert.equal(missing.status, 404)
+      assert.equal((await missing.json()).error.code, 'not-found')
+      const missingRecord = await getThumb('?id=' + randomUUID() + '&attachmentId=' + encodeURIComponent(imageId))
+      assert.equal(missingRecord.status, 404)
+      const missingParams = await getThumb('?id=' + encodeURIComponent(row.id))
+      assert.equal((await missingParams.json()).error.code, 'invalid-request')
+
+      const removed = await h.post(FOLLOWUPS.update, {
+        id: row.id,
+        updatedAt: row.updatedAt,
+        text: 'Image removed.',
+        removeAttachmentIds: [imageId],
+      })
+      assert.equal(removed.ok, true)
+      const gone = await getThumb('?id=' + encodeURIComponent(row.id) + '&attachmentId=' + encodeURIComponent(imageId))
+      assert.equal(gone.status, 404, 'a removed ref is no longer served')
+      assert.equal(h.world.imageBytes.has(imageId), true, 'thumbnail access does not delete bytes')
+    } finally {
+      await h.dispose()
     }
   } finally {
     Date.now = realNow

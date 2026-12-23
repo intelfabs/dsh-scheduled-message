@@ -81,6 +81,7 @@ import {
   isLate,
   isValidTimeZone,
   localParts,
+  mergeFollowupEdit,
   migrateRecord,
   mintFollowupRecord,
   nextUpdatedAt,
@@ -102,6 +103,7 @@ import {
   transitionFollowup,
   validateCreateRequest,
   validateFollowupCreate,
+  validateFollowupEdit,
   validateMerged,
   validateMessageContent,
   validateTarget,
@@ -1629,6 +1631,161 @@ test('followupDigest is a canonical SHA-256 over the semantic fields', () => {
     })
     assert.notEqual(changed.submissionDigest, base.submissionDigest, JSON.stringify(change))
   }
+})
+
+test('validateFollowupEdit accepts every edit field and rejects malformed or empty edits', () => {
+  const version = '2026-12-22T10:00:00.000Z'
+  const base = { id: FOLLOWUP_ID, updatedAt: version }
+  const text = validateFollowupEdit({ ...base, text: '  Edited message.  ' })
+  assert.equal(text.ok, true)
+  assert.equal(text.value.text, 'Edited message.')
+  assert.equal(text.value.updatedAt, version)
+
+  const destination = validateFollowupEdit({ ...base, targetWorkspaceId: '  ws-docs  ' })
+  assert.equal(destination.value.targetWorkspaceId, 'ws-docs')
+
+  const images = validateFollowupEdit({ ...base, addImages: [FOLLOWUP_IMAGE, { mediaType: 'image/jpeg', data: 'REVG' }] })
+  assert.equal(images.ok, true)
+  assert.deepEqual(images.value.addImages, [
+    { mediaType: 'image/png', data: 'QUJD', name: 'shot.png' },
+    { mediaType: 'image/jpeg', data: 'REVG' },
+  ])
+
+  const files = validateFollowupEdit({ ...base, addFileIds: [' stage-1 ', 'stage-2', 'stage-1', 'stage-2'] })
+  assert.deepEqual(files.value.addFileIds, ['stage-1', 'stage-2'])
+
+  const removed = validateFollowupEdit({ ...base, removeAttachmentIds: [' att-1 ', 'att-2', 'att-1'] })
+  assert.deepEqual(removed.value.removeAttachmentIds, ['att-1', 'att-2'])
+
+  const combined = validateFollowupEdit({
+    ...base,
+    text: 'Changed',
+    targetWorkspaceId: 'ws-docs',
+    addImages: [FOLLOWUP_IMAGE],
+    addFileIds: ['stage-3'],
+    removeAttachmentIds: ['att-1'],
+  })
+  assert.equal(combined.ok, true)
+  assert.deepEqual(Object.keys(combined.value), [
+    'id', 'updatedAt', 'text', 'targetWorkspaceId', 'addImages', 'addFileIds', 'removeAttachmentIds',
+  ])
+  assert.equal(JSON.stringify(base), JSON.stringify({ id: FOLLOWUP_ID, updatedAt: version }), 'input is not mutated')
+
+  const cases = [
+    [{ ...base, extra: true }, 'invalid-request'],
+    [{ id: 'not-a-uuid', updatedAt: version, text: 'x' }, 'invalid-id'],
+    [{ id: FOLLOWUP_ID, text: 'x' }, 'invalid-request'],
+    [{ id: FOLLOWUP_ID, updatedAt: 'yesterday', text: 'x' }, 'invalid-request'],
+    [{ ...base, text: 42 }, 'invalid-text'],
+    [{ ...base, text: 'a'.repeat(MAX_TEXT_CHARS + 1) }, 'text-too-long'],
+    [{ ...base, targetWorkspaceId: '   ' }, 'invalid-target-workspace-id'],
+    [{ ...base, addImages: 'not-an-array' }, 'invalid-images'],
+    [{ ...base, addImages: [{ mediaType: 'image/png', data: '' }] }, 'invalid-images'],
+    [{ ...base, addImages: Array.from({ length: MAX_IMAGES + 1 }, () => FOLLOWUP_IMAGE) }, 'too-many-images'],
+    [{ ...base, addFileIds: 'stage-1' }, 'invalid-files'],
+    [{ ...base, addFileIds: ['stage-1', '  '] }, 'invalid-files'],
+    [{ ...base, removeAttachmentIds: 'att-1' }, 'invalid-attachment-ids'],
+    [{ ...base, removeAttachmentIds: [42] }, 'invalid-attachment-ids'],
+    [base, 'nothing-to-update'],
+    [{ ...base, addImages: [], addFileIds: [], removeAttachmentIds: [] }, 'nothing-to-update'],
+    [null, 'invalid-request'],
+  ]
+  for (const [payload, code] of cases) {
+    const result = validateFollowupEdit(payload)
+    assert.equal(result.ok, false, JSON.stringify(payload))
+    assert.equal(result.code, code, JSON.stringify(payload))
+  }
+})
+
+test('mergeFollowupEdit changes only message content/destination/attachments and keeps identity immutable', () => {
+  const base = mintedFollowup({ text: 'Original text.', images: [FOLLOWUP_IMAGE], fileIds: ['stage-old'] })
+  const edit = validateFollowupEdit({
+    id: base.id,
+    updatedAt: base.updatedAt,
+    text: '  Edited text.  ',
+    targetWorkspaceId: ' ws-docs ',
+    addImages: [FOLLOWUP_IMAGE, { mediaType: 'image/jpeg', data: 'REVG' }],
+    addFileIds: ['stage-new', 'att-file-1'],
+    removeAttachmentIds: ['att-image-1'],
+  }).value
+  const additions = {
+    images: [
+      { attachmentId: 'att-image-2', mediaType: 'image/png', bytes: 3, name: 'shot.png' },
+      { attachmentId: 'att-image-3', mediaType: 'image/jpeg', bytes: 3 },
+    ],
+    files: [
+      { attachmentId: 'stage-new', name: 'new.txt', bytes: 5 },
+      { ...base.files[0] },
+    ],
+  }
+  const snapshot = JSON.stringify({ base, edit, additions })
+  const result = mergeFollowupEdit(base, edit, additions)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  assert.equal(JSON.stringify({ base, edit, additions }), snapshot, 'inputs are not mutated')
+  const merged = result.value
+  assert.equal(merged.text, 'Edited text.')
+  assert.equal(merged.targetWorkspaceId, 'ws-docs')
+  assert.deepEqual(merged.images, additions.images)
+  assert.deepEqual(merged.files, [base.files[0], additions.files[0]], 'an already stored file id reuses its ref once')
+  for (const key of [
+    'id', 'submissionDigest', 'executionId', 'proposedSessionId', 'sourceSessionId',
+    'timeZone', 'status', 'createdAt', 'updatedAt', 'attempts',
+  ]) {
+    assert.equal(merged[key], base[key], key + ' is unchanged')
+  }
+  for (const key of ['claimedAt', 'newSessionId', 'promptAcceptedAt', 'failureCode', 'error']) {
+    assert.equal(Object.hasOwn(merged, key), false, key + ' stays absent')
+  }
+  assert.deepEqual(parseFollowupRecord(merged), merged)
+  assert.equal(merged.submissionDigest, base.submissionDigest, 'create idempotency fingerprint is unchanged')
+})
+
+test('mergeFollowupEdit rejects stale versions, empty final content, bad refs and too many images', () => {
+  const base = mintedFollowup({ text: 'Original', images: [FOLLOWUP_IMAGE] })
+  const version = base.updatedAt
+  const stale = mergeFollowupEdit(base, {
+    id: base.id,
+    updatedAt: '2026-12-22T09:59:59.000Z',
+    text: 'Stale',
+  })
+  assert.equal(stale.ok, false)
+  assert.equal(stale.code, 'conflict')
+  assert.deepEqual(stale.current, base)
+
+  const wrongId = mergeFollowupEdit(base, {
+    id: 'ffffffff-6666-4666-8666-666666666666',
+    updatedAt: version,
+    text: 'Wrong record',
+  })
+  assert.equal(wrongId.code, 'invalid-id')
+
+  const emptyText = mergeFollowupEdit(mintedFollowup(), { id: base.id, updatedAt: version, text: '   ' })
+  assert.equal(emptyText.code, 'empty', 'a text-only record cannot be blanked')
+  const removeOnly = mergeFollowupEdit(
+    mintedFollowup({ text: '', images: [FOLLOWUP_IMAGE] }),
+    { id: base.id, updatedAt: version, removeAttachmentIds: ['att-image-1'] },
+  )
+  assert.equal(removeOnly.code, 'empty', 'removing the last attachment from an empty message is refused')
+
+  const missingImages = mergeFollowupEdit(base, {
+    id: base.id, updatedAt: version, addImages: [FOLLOWUP_IMAGE],
+  }, { images: [], files: [] })
+  assert.equal(missingImages.code, 'invalid-images')
+  const missingFiles = mergeFollowupEdit(base, {
+    id: base.id, updatedAt: version, addFileIds: ['stage-new'],
+  }, { images: [], files: [] })
+  assert.equal(missingFiles.code, 'invalid-files')
+  const badImageRef = mergeFollowupEdit(base, {
+    id: base.id, updatedAt: version, addImages: [FOLLOWUP_IMAGE],
+  }, { images: [{ attachmentId: 'att-new', mediaType: 'image/png', data: 'inline' }], files: [] })
+  assert.equal(badImageRef.code, 'invalid-images')
+
+  const tenImages = Array.from({ length: MAX_IMAGES }, () => FOLLOWUP_IMAGE)
+  const full = mintedFollowup({ text: 'Full', images: tenImages })
+  const tooMany = mergeFollowupEdit(full, {
+    id: base.id, updatedAt: version, addImages: [FOLLOWUP_IMAGE],
+  }, { images: [{ attachmentId: 'att-image-11', mediaType: 'image/png', bytes: 3 }], files: [] })
+  assert.equal(tooMany.code, 'too-many-images')
 })
 
 test('mintFollowupRecord builds the initial waiting record without minting ids', () => {

@@ -30,9 +30,10 @@ export function domainTable(schema) {
 /**
  * Build the `storageDomain` service the Host injects.
  * @param log - optional sink receiving `[event, detail]` rows.
+ * @param hooks - optional test-only lifecycle hooks (`beforeUpdate`).
  * @returns a service with one asynchronous `open`.
  */
-export function createStorageDomainStub(log) {
+export function createStorageDomainStub(log, hooks = {}) {
   const opened = []
   /** Durable backing per domain name, so close + open on one stub reopens prior rows. */
   const backing = new Map()
@@ -85,6 +86,9 @@ export function createStorageDomainStub(log) {
               return removed
             },
             async update(key, change) {
+              if (typeof hooks?.beforeUpdate === 'function') {
+                await hooks.beforeUpdate({ specName: spec.name, table: name, key, map, schema })
+              }
               const current = map.get(key)
               if (current === undefined) {
                 const error = new Error(`domain '${spec.name}' table '${name}' has no record '${key}' to update`)

@@ -2117,10 +2117,22 @@ export function apply(ctx) {
       fetch: async (request) => await followups.handleCreate(request),
     }))
     routes.push(mount({
+      path: ROUTE_PREFIX + '/followups/update',
+      methods: ['POST'],
+      requestBody: 'streaming',
+      fetch: async (request) => await followups.handleUpdate(request),
+    }))
+    routes.push(mount({
       path: ROUTE_PREFIX + '/followups/list',
       methods: ['GET'],
       requestBody: 'buffered',
       fetch: async (request) => await followups.handleList(request),
+    }))
+    routes.push(mount({
+      path: ROUTE_PREFIX + '/followups/thumb',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => await followups.handleFollowupThumb(request),
     }))
     routes.push(mount({
       path: ROUTE_PREFIX + '/followups/cancel',

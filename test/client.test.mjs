@@ -1896,7 +1896,7 @@ test('follow-up status mapping covers every waiting reason, prioritizes input re
   assert.equal(cancelled.kind, 'recent')
   assert.equal(cancelled.key, 'followups.status.cancelled')
   assert.deepEqual(cancelled.actions, {
-    openSource: false, cancel: false, retry: false, review: false, dismiss: false, open: false,
+    openSource: false, cancel: false, edit: false, retry: false, review: false, dismiss: false, open: false,
   }, 'cancelled rows are history only')
 
   const failedRetry = internals.followupView(row({ status: 'failed', recoveryAction: 'retry', failureCode: 'persistent' }))
@@ -2351,6 +2351,173 @@ test('follow-up cards render routes, previews, attachment counts, status lines a
   assert.ok(cancelled.nodes.some(node => node.children?.[0] === en['followups.status.cancelled']))
 })
 
+test('waiting follow-up cards expose Edit while non-waiting rows do not', async () => {
+  const internals = await loadInternals()
+  const en = JSON.parse(read('locale/en.json'))
+  const t = translate(en)
+  const base = {
+    id: 'fu-edit',
+    status: 'waiting',
+    waitingReason: 'waiting-subagents',
+    sourceSessionId: 'source-1',
+    sourceTitle: 'Fix checkout tests',
+    targetWorkspaceId: 'ws-shop',
+    targetWorkspaceTitle: 'Shop',
+    text: 'Review this.',
+    updatedAt: '2026-11-15T07:00:01.000Z',
+  }
+  assert.equal(internals.followupView(base).actions.edit, true)
+  for (const status of ['firing', 'failed', 'started', 'cancelled']) {
+    assert.equal(internals.followupView({ ...base, status }).actions.edit, false, status)
+  }
+  const calls = []
+  const card = internals.FollowupCard({
+    t,
+    row: base,
+    busy: false,
+    confirming: false,
+    canNavigate: false,
+    onEdit: target => calls.push(target.id),
+    onAskCancel: () => undefined,
+    onOpenSource: () => undefined,
+    onRetry: () => undefined,
+    onReview: () => undefined,
+    onDismiss: () => undefined,
+    onOpenSession: () => undefined,
+  })
+  const editButton = nodesOf(card).find(node => node.type === 'button' && flatText(node.children) === en['followups.edit'])
+  assert.ok(editButton !== undefined, 'waiting row has Edit')
+  editButton.props.onClick()
+  assert.deepEqual(calls, ['fu-edit'])
+  for (const status of ['firing', 'failed', 'started', 'cancelled']) {
+    const other = internals.FollowupCard({
+      t,
+      row: { ...base, status, ...(status === 'started' ? { newSessionId: 'session-new' } : {}), ...(status === 'failed' ? { failureCode: 'source-missing' } : {}) },
+      busy: false,
+      confirming: false,
+      canNavigate: true,
+      onEdit: () => undefined,
+      onAskCancel: () => undefined,
+      onOpenSource: () => undefined,
+      onRetry: () => undefined,
+      onReview: () => undefined,
+      onDismiss: () => undefined,
+      onOpenSession: () => undefined,
+    })
+    assert.equal(nodesOf(other).some(node => node.type === 'button' && flatText(node.children) === en['followups.edit']), false, status)
+  }
+})
+
+test('follow-up edit helpers send only changed fields and block empty, pending or destination-less saves', async () => {
+  const internals = await loadInternals()
+  const row = {
+    id: 'fu-edit',
+    status: 'waiting',
+    updatedAt: '2026-11-15T07:00:01.000Z',
+    text: 'Original wording.',
+    targetWorkspaceId: 'ws-shop',
+    images: [{ attachmentId: 'img-old', name: 'old.png', bytes: 120, mediaType: 'image/png' }],
+    files: [{ attachmentId: 'file-old', name: 'old.pdf', bytes: 80 }],
+  }
+  const workspaces = [
+    { id: 'ws-shop', title: 'Shop', path: 'C:/work/shop' },
+    { id: 'ws-docs', title: 'Docs', path: 'C:/docs' },
+  ]
+  assert.equal(internals.followupEditPayload(row, {
+    version: row.updatedAt,
+    text: '  Original wording.  ',
+    targetWorkspaceId: 'ws-shop',
+    images: [],
+    files: [],
+    removedAttachmentIds: [],
+  }), null, 'no semantic change means no payload')
+
+  const payload = internals.followupEditPayload(row, {
+    version: '2026-11-15T07:00:09.000Z',
+    text: '  New wording.  ',
+    targetWorkspaceId: 'ws-docs',
+    images: [{ data: 'QUJD', mediaType: 'image/png', name: 'new.png' }],
+    files: [
+      { fileId: 'stage-new', name: 'new.txt' },
+      { fileId: 'stage-expired', expired: true },
+    ],
+    removedAttachmentIds: ['img-old', 'file-old', 'not-on-record'],
+  })
+  assert.deepEqual(payload, {
+    id: 'fu-edit',
+    updatedAt: '2026-11-15T07:00:09.000Z',
+    text: 'New wording.',
+    targetWorkspaceId: 'ws-docs',
+    addImages: [{ data: 'QUJD', mediaType: 'image/png', name: 'new.png' }],
+    addFileIds: ['stage-new'],
+    removeAttachmentIds: ['img-old', 'file-old'],
+  })
+  assert.deepEqual(Object.keys(payload).sort(), [
+    'addFileIds', 'addImages', 'id', 'removeAttachmentIds', 'targetWorkspaceId', 'text', 'updatedAt',
+  ])
+  assert.equal(JSON.stringify(payload).includes(Buffer.from('old-image').toString('base64')), false)
+  assert.equal(payload.addImages.length, 1, 'existing image refs are never resent as base64')
+
+  const removeOnly = internals.followupEditPayload(row, {
+    version: row.updatedAt,
+    text: 'Original wording.',
+    targetWorkspaceId: 'ws-shop',
+    images: [],
+    files: [],
+    removedAttachmentIds: ['img-old'],
+  })
+  assert.deepEqual(removeOnly, {
+    id: 'fu-edit',
+    updatedAt: row.updatedAt,
+    removeAttachmentIds: ['img-old'],
+  })
+
+  const baseState = {
+    row,
+    version: row.updatedAt,
+    targetWorkspaceId: 'ws-shop',
+    text: 'Original wording.',
+    images: [],
+    files: [],
+    uploads: [],
+    removedAttachmentIds: [],
+    workspaces,
+  }
+  assert.equal(internals.followupEditState(baseState).canSubmit, false, 'no changes cannot be saved')
+  const setText = internals.followupEditState({ ...baseState, text: 'Changed.' })
+  assert.equal(setText.canSubmit, true)
+  assert.deepEqual(setText.payload, { id: 'fu-edit', updatedAt: row.updatedAt, text: 'Changed.' })
+  assert.equal(internals.followupEditState({ ...baseState, text: 'Changed.', uploads: [{ localId: 'u1' }] }).uploadProblem,
+    'followups.editUploadsPending')
+  assert.equal(internals.followupEditState({
+    ...baseState,
+    text: 'Changed.',
+    files: [{ fileId: 'stage-expired', expired: true }],
+  }).uploadProblem, 'followups.attachmentsExpired')
+  assert.equal(internals.followupEditState({ ...baseState, text: 'Changed.', targetWorkspaceId: 'ws-gone' }).destProblem,
+    'followups.destMissing')
+  const loading = internals.followupEditState({ ...baseState, text: 'Changed.', workspaces: [], workspacesLoading: true })
+  assert.equal(loading.destProblem, null)
+  assert.equal(loading.canSubmit, false, 'destination must resolve before saving')
+
+  const emptyFinal = internals.followupEditState({
+    ...baseState,
+    text: '   ',
+    removedAttachmentIds: ['img-old', 'file-old'],
+  })
+  assert.equal(emptyFinal.contentProblem, 'followups.contentEmpty')
+  assert.equal(emptyFinal.canSubmit, false, 'removing every attachment with blank text is blocked')
+  const keptOne = internals.followupEditState({
+    ...baseState,
+    text: '',
+    removedAttachmentIds: ['img-old'],
+  })
+  assert.equal(keptOne.contentProblem, null)
+  assert.equal(keptOne.canSubmit, true, 'an existing file keeps the final message non-empty')
+  assert.equal(internals.followupEditDirty(row, { text: row.text, targetWorkspaceId: 'ws-shop', images: [], files: [], uploads: [], removedAttachmentIds: [] }), false)
+  assert.equal(internals.followupEditDirty(row, { text: 'Changed.', targetWorkspaceId: 'ws-shop', images: [], files: [], uploads: [], removedAttachmentIds: [] }), true)
+})
+
 // ---------------------------------------------------------------- client test harness
 
 /**
@@ -2731,6 +2898,8 @@ async function setupDialog(options = {}) {
   const t = translate(en)
   const closed = []
   const created = []
+  const updated = []
+  const conflicts = []
   const handler = options.handler ?? (async () => okEnvelope({
     items: [],
     workspaces: dialogWorkspaces,
@@ -2750,6 +2919,15 @@ async function setupDialog(options = {}) {
     locale: 'en',
     onClose: () => closed.push(true),
     onCreated: (row, info) => created.push([row, info]),
+    ...(options.editRow === undefined ? {} : { editRow: options.editRow }),
+    onUpdated: (row) => {
+      updated.push(row)
+      if (typeof options.onUpdated === 'function') options.onUpdated(row)
+    },
+    onEditConflict: (row) => {
+      conflicts.push(row)
+      if (typeof options.onEditConflict === 'function') options.onEditConflict(row)
+    },
   }
   const tree = hooks.mount(internals.FollowupDialog, props)
   const cleanup = () => {
@@ -2757,8 +2935,337 @@ async function setupDialog(options = {}) {
     fetchStub.restore()
     env.restore()
   }
-  return { hooks, plugin, internals, env, fetchStub, applied, en, t, props, tree, closed, created, cleanup }
+  return {
+    hooks, plugin, internals, env, fetchStub, applied, en, t, props, tree,
+    closed, created, updated, conflicts, cleanup,
+  }
 }
+
+const editDialogRow = (overrides = {}) => ({
+  id: 'fu-edit',
+  status: 'waiting',
+  waitingReason: 'waiting-subagents',
+  sourceSessionId: 'row-1',
+  sourceTitle: 'Fix checkout tests',
+  sourceShortId: 'row-1',
+  targetWorkspaceId: 'ws-shop',
+  targetWorkspaceTitle: 'Shop',
+  targetWorkspacePath: 'C:/work/shop',
+  text: 'Original wording.',
+  images: [{ attachmentId: 'img-old', mediaType: 'image/png', bytes: 120, name: 'old.png' }],
+  files: [{ attachmentId: 'file-old', name: 'old.pdf', bytes: 80 }],
+  imageCount: 1,
+  fileCount: 1,
+  attachmentCount: 2,
+  createdAt: '2026-11-15T07:00:00.000Z',
+  updatedAt: '2026-11-15T07:00:01.000Z',
+  attempts: 0,
+  ...overrides,
+})
+
+test('edit dialog prefills the waiting row, keeps source read-only, confirms dirty close and sends only changes', async () => {
+  const row = editDialogRow()
+  const updateDeferred = deferred()
+  const updateBodies = []
+  const setup = await setupDialog({
+    editRow: row,
+    handler: async (call) => {
+      if (call.url.endsWith('/followups/sources')) {
+        return okEnvelope({
+          items: [dialogSource('row-1', 'Fix checkout tests', 1, 'ws-shop')],
+          workspaces: dialogWorkspaces,
+          now: Date.parse('2026-11-15T08:00:00.000Z'),
+          totalEligible: 1,
+        })
+      }
+      if (call.url.endsWith('/followups/update')) {
+        updateBodies.push(call.body)
+        return updateDeferred.promise
+      }
+      throw new Error('unexpected ' + call.url)
+    },
+  })
+  try {
+    let tree = await flushAsync(setup.hooks)
+    assert.ok(findNodeByText(tree, setup.en['followups.editTitle']))
+    assert.equal(findButtonByText(tree, setup.en['followups.change']), undefined, 'source has no picker/Change control')
+    assert.ok(nodesByClass(tree, 'dsm-fu-source-title').some(node => flatText(node.children).includes('Fix checkout tests')))
+    assert.ok(findNodeByText(tree, setup.en['followups.editSourceFixed']))
+
+    const textarea = () => nodesOf(tree).find(node => node.type === 'textarea')
+    const destSelect = () => nodesOf(tree).find(node => node.type === 'select')
+    const submit = () => nodesOf(tree).find(node => node.type === 'button' && String(node.props.className).includes('dsm-fu-submit'))
+    const chip = text => nodesByClass(tree, 'dsm-attach').find(node => flatText(node.children).includes(text))
+    const removeIn = text => nodesOf(chip(text)).find(node => node.type === 'button' && String(node.props.className).includes('dsm-attach-remove'))
+    assert.equal(textarea().props.value, 'Original wording.')
+    assert.equal(destSelect().props.value, 'ws-shop')
+    assert.ok(chip('old.png') && chip('old.pdf'), 'existing attachments are prefilled as removable chips')
+    const thumb = nodesByClass(tree, 'dsm-attach-thumb')[0]
+    assert.ok(thumb !== undefined)
+    assert.equal(thumb.props.src, '/api/dsh-scheduled-message/followups/thumb?id=fu-edit&attachmentId=img-old')
+    assert.equal(submit().props.disabled, true, 'no change means nothing to save')
+    assert.equal(flatText(submit().children), setup.en['followups.saveChanges'])
+
+    // Dirty close keeps the existing discard confirmation and its edit wording.
+    textarea().props.onChange({ target: { value: 'Edited wording.' } })
+    tree = setup.hooks.rerender()
+    const close = nodesOf(tree).find(node => node.type === 'button' && node.props['aria-label'] === setup.en['dialog.close'])
+    close.props.onClick()
+    tree = setup.hooks.rerender()
+    assert.ok(findNodeByText(tree, setup.en['followups.editDiscardBody']))
+    assert.equal(setup.closed.length, 0, 'dirty close waits for confirmation')
+    findButtonByText(tree, setup.en['followups.discardNo']).props.onClick()
+    tree = setup.hooks.rerender()
+    assert.equal(findNodeByText(tree, setup.en['followups.editDiscardBody']), undefined)
+    assert.equal(textarea().props.value, 'Edited wording.', 'draft survives Keep editing')
+
+    // Removing both existing attachments and blanking the text blocks Save.
+    removeIn('old.png').props.onClick()
+    tree = setup.hooks.rerender()
+    removeIn('old.pdf').props.onClick()
+    tree = setup.hooks.rerender()
+    assert.equal(chip('old.png'), undefined)
+    assert.equal(chip('old.pdf'), undefined)
+    textarea().props.onChange({ target: { value: '   ' } })
+    tree = setup.hooks.rerender()
+    assert.equal(submit().props.disabled, true)
+    assert.ok(findNodeByText(tree, setup.en['followups.contentEmpty']))
+
+    textarea().props.onChange({ target: { value: 'Edited wording.' } })
+    destSelect().props.onChange({ target: { value: 'ws-docs' } })
+    tree = setup.hooks.rerender()
+    assert.equal(submit().props.disabled, false)
+    submit().props.onClick()
+    submit().props.onClick()
+    tree = setup.hooks.rerender()
+    assert.equal(updateBodies.length, 1, 'saving is locked against a double submit')
+    assert.equal(submit().props.disabled, true)
+    assert.ok(flatText(submit().children).includes(setup.en['followups.savingChanges']))
+    assert.deepEqual(updateBodies[0], {
+      id: 'fu-edit',
+      updatedAt: '2026-11-15T07:00:01.000Z',
+      text: 'Edited wording.',
+      targetWorkspaceId: 'ws-docs',
+      removeAttachmentIds: ['img-old', 'file-old'],
+    })
+    assert.equal('addImages' in updateBodies[0], false, 'existing images are never resent as base64')
+    assert.equal('addFileIds' in updateBodies[0], false, 'existing files are never resent as staged ids')
+    const returned = { ...row, text: 'Edited wording.', targetWorkspaceId: 'ws-docs', images: [], files: [], updatedAt: '2026-11-15T07:00:09.000Z' }
+    updateDeferred.resolve(okEnvelope({ followup: returned }))
+    tree = await flushAsync(setup.hooks)
+    assert.equal(setup.updated.length, 1)
+    assert.equal(setup.updated[0].id, 'fu-edit')
+    assert.equal(setup.updated[0].updatedAt, '2026-11-15T07:00:09.000Z')
+  } finally {
+    setup.cleanup()
+  }
+})
+
+test('edit dialog adds new images and files through attach, drop and paste, omits local removals, and sends only additions', async () => {
+  const row = editDialogRow()
+  const updateBodies = []
+  const instances = []
+  class FakeFileReader {
+    readAsDataURL(file) {
+      this.result = file.dataUrl
+      if (typeof this.onload === 'function') this.onload()
+    }
+  }
+  class FakeXHR {
+    constructor() {
+      this.upload = {}
+      this.status = 0
+      this.responseText = ''
+      instances.push(this)
+    }
+    open(method, url) {
+      this.method = method
+      this.url = url
+    }
+    send(file) {
+      this.file = file
+    }
+    respond(payload) {
+      this.status = 200
+      this.responseText = JSON.stringify(payload)
+      if (typeof this.onload === 'function') this.onload()
+    }
+  }
+  const setup = await setupDialog({
+    editRow: row,
+    setupEnv: () => {
+      globalThis.FileReader = FakeFileReader
+      globalThis.XMLHttpRequest = FakeXHR
+    },
+    handler: async (call) => {
+      if (call.url.endsWith('/followups/sources')) {
+        return okEnvelope({
+          items: [dialogSource('row-1', 'Fix checkout tests', 1, 'ws-shop')],
+          workspaces: dialogWorkspaces,
+          now: Date.parse('2026-11-15T08:00:00.000Z'),
+          totalEligible: 1,
+        })
+      }
+      if (call.url.endsWith('/followups/update')) {
+        updateBodies.push(call.body)
+        return okEnvelope({ followup: { ...row, updatedAt: '2026-11-15T07:00:09.000Z' } })
+      }
+      throw new Error('unexpected ' + call.url)
+    },
+  })
+  try {
+    let tree = await flushAsync(setup.hooks)
+    const fileInput = () => nodesOf(tree).find(node => node.type === 'input' && node.props.type === 'file')
+    const submit = () => nodesOf(tree).find(node => node.type === 'button' && String(node.props.className).includes('dsm-fu-submit'))
+    const dialog = () => nodesByClass(tree, 'dsm-dialog')[0]
+    const chip = text => nodesByClass(tree, 'dsm-attach').find(node => flatText(node.children).includes(text))
+    const removeIn = text => nodesOf(chip(text)).find(node => node.type === 'button' && String(node.props.className).includes('dsm-attach-remove'))
+
+    fileInput().props.onChange({
+      target: {
+        files: [{ name: 'remove-me.png', type: 'image/png', size: 20, dataUrl: 'data:image/png;base64,UkVN' }],
+        value: '',
+      },
+    })
+    tree = await flushAsync(setup.hooks)
+    assert.ok(chip('remove-me.png'))
+    removeIn('remove-me.png').props.onClick()
+    tree = setup.hooks.rerender()
+    assert.equal(chip('remove-me.png'), undefined, 'newly added attachments can be removed locally before save')
+
+    fileInput().props.onChange({
+      target: {
+        files: [{ name: 'added.png', type: 'image/png', size: 30, dataUrl: 'data:image/png;base64,QURBRA==' }],
+        value: '',
+      },
+    })
+    tree = await flushAsync(setup.hooks)
+    assert.ok(chip('added.png'))
+    dialog().props.onDrop({
+      preventDefault: noop,
+      dataTransfer: {
+        files: [{ name: 'dropped.pdf', type: 'application/pdf', size: 42 }],
+        types: ['Files'],
+      },
+    })
+    tree = setup.hooks.rerender()
+    assert.equal(instances.length, 1, 'drop starts the existing upload path for new files')
+    assert.equal(submit().props.disabled, true, 'pending upload blocks saving an edit')
+    assert.ok(findNodeByText(tree, setup.en['followups.editUploadsPending']))
+    instances[0].respond({ ok: true, value: { fileId: 'stage-dropped', name: 'dropped.pdf', bytes: 42 } })
+    tree = await flushAsync(setup.hooks)
+    assert.ok(chip('dropped.pdf'))
+    dialog().props.onPaste({
+      preventDefault: noop,
+      clipboardData: {
+        files: [{ name: 'pasted.png', type: 'image/png', size: 50, dataUrl: 'data:image/png;base64,UEFTVEU=' }],
+      },
+    })
+    tree = await flushAsync(setup.hooks)
+    assert.ok(chip('pasted.png'))
+    assert.equal(nodesByClass(tree, 'dsm-attach').length, 5, 'two existing attachments plus the three new attachments')
+    assert.equal(submit().props.disabled, false)
+    submit().props.onClick()
+    tree = await flushAsync(setup.hooks)
+    assert.equal(updateBodies.length, 1)
+    assert.deepEqual(updateBodies[0], {
+      id: 'fu-edit',
+      updatedAt: '2026-11-15T07:00:01.000Z',
+      addImages: [
+        { data: 'QURBRA==', mediaType: 'image/png', name: 'added.png' },
+        { data: 'UEFTVEU=', mediaType: 'image/png', name: 'pasted.png' },
+      ],
+      addFileIds: ['stage-dropped'],
+    })
+    assert.equal('text' in updateBodies[0], false)
+    assert.equal('targetWorkspaceId' in updateBodies[0], false)
+    assert.equal('removeAttachmentIds' in updateBodies[0], false)
+    assert.equal(setup.updated.length, 1)
+  } finally {
+    setup.cleanup()
+  }
+})
+
+test('edit conflict keeps the draft, advances only the version for a deliberate retry, and reports non-waiting rows', async () => {
+  {
+    const row = editDialogRow()
+    const current = { ...row, text: 'Changed in another tab.', updatedAt: '2026-11-15T07:00:05.000Z' }
+    const updateBodies = []
+    let attempt = 0
+    const setup = await setupDialog({
+      editRow: row,
+      handler: async (call) => {
+        if (call.url.endsWith('/followups/sources')) {
+          return okEnvelope({ items: [], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 0 })
+        }
+        if (call.url.endsWith('/followups/update')) {
+          updateBodies.push(call.body)
+          attempt += 1
+          if (attempt === 1) return errorEnvelope('conflict', { current })
+          return okEnvelope({ followup: { ...current, text: 'My draft.', updatedAt: '2026-11-15T07:00:09.000Z' } })
+        }
+        throw new Error('unexpected ' + call.url)
+      },
+    })
+    try {
+      let tree = await flushAsync(setup.hooks)
+      const textarea = () => nodesOf(tree).find(node => node.type === 'textarea')
+      const submit = () => nodesOf(tree).find(node => node.type === 'button' && String(node.props.className).includes('dsm-fu-submit'))
+      textarea().props.onChange({ target: { value: 'My draft.' } })
+      tree = setup.hooks.rerender()
+      submit().props.onClick()
+      tree = await flushAsync(setup.hooks)
+      assert.equal(updateBodies.length, 1)
+      assert.equal(updateBodies[0].updatedAt, row.updatedAt)
+      assert.equal(setup.conflicts.length, 1, 'current row is handed back for upsert')
+      assert.equal(setup.conflicts[0].updatedAt, current.updatedAt)
+      assert.equal(textarea().props.value, 'My draft.', 'draft stays visible after a conflict')
+      assert.ok(findNodeByText(tree, setup.en['followups.editConflict']))
+      assert.equal(submit().props.disabled, false, 'a deliberate second Save is possible')
+      assert.equal(setup.updated.length, 0, 'the first attempt did not silently overwrite')
+      submit().props.onClick()
+      tree = await flushAsync(setup.hooks)
+      assert.equal(updateBodies.length, 2)
+      assert.equal(updateBodies[1].updatedAt, current.updatedAt, 'retry uses the returned version as its baseline')
+      assert.equal(updateBodies[1].text, 'My draft.')
+      assert.equal(setup.updated.length, 1)
+    } finally {
+      setup.cleanup()
+    }
+  }
+  {
+    const row = editDialogRow()
+    const firing = { ...row, status: 'firing', updatedAt: '2026-11-15T07:00:05.000Z' }
+    let attempts = 0
+    const setup = await setupDialog({
+      editRow: row,
+      handler: async (call) => {
+        if (call.url.endsWith('/followups/sources')) {
+          return okEnvelope({ items: [], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 0 })
+        }
+        if (call.url.endsWith('/followups/update')) {
+          attempts += 1
+          return errorEnvelope('not-waiting', { current: firing })
+        }
+        throw new Error('unexpected ' + call.url)
+      },
+    })
+    try {
+      let tree = await flushAsync(setup.hooks)
+      nodesOf(tree).find(node => node.type === 'textarea').props.onChange({ target: { value: 'Too late.' } })
+      tree = setup.hooks.rerender()
+      nodesOf(tree).find(node => node.type === 'button' && String(node.props.className).includes('dsm-fu-submit')).props.onClick()
+      tree = await flushAsync(setup.hooks)
+      assert.equal(attempts, 1)
+      assert.equal(setup.conflicts.length, 1)
+      assert.equal(setup.conflicts[0].status, 'firing')
+      assert.equal(setup.updated.length, 0)
+      assert.equal(setup.closed.length, 0, 'the page closes and reports a non-waiting conflict through its callback')
+    } finally {
+      setup.cleanup()
+    }
+  }
+})
 
 test('dialog common path: loading, full search, selection, timing, workspace follow/override, draft preservation and locked submit', async () => {
   const sources = [
@@ -3606,6 +4113,7 @@ async function setupPage(options = {}) {
     actionCalls: [],
     clearCalls: [],
     createCalls: [],
+    updateCalls: [],
   }
   const pendingCount = rows => rows.filter(row => row.status === 'waiting' || row.status === 'firing').length
   const clearableCount = rows => rows.filter(row => row.status === 'started' || row.status === 'cancelled').length
@@ -3616,6 +4124,9 @@ async function setupPage(options = {}) {
     }
     if (url.endsWith('/targets')) return okEnvelope({ workspaces: targets })
     if (url.endsWith('/repeating')) return okEnvelope({ available: false, items: [] })
+    if (url.includes('/followups/sources')) {
+      return okEnvelope({ items: [], workspaces: targets, now, totalEligible: 0 })
+    }
     if (url.includes('/followups/list')) {
       state.followupListUrls.push(url)
       if (state.followupGate !== null) await state.followupGate
@@ -3647,6 +4158,11 @@ async function setupPage(options = {}) {
     if (url.endsWith('/followups/create')) {
       state.createCalls.push(call.body)
       if (typeof options.onCreate === 'function') return options.onCreate(call, state)
+      return okEnvelope({ followup: null })
+    }
+    if (url.endsWith('/followups/update')) {
+      state.updateCalls.push(call.body)
+      if (typeof options.onUpdate === 'function') return options.onUpdate(call, state)
       return okEnvelope({ followup: null })
     }
     throw new Error('unexpected page fetch ' + url)
@@ -3885,5 +4401,63 @@ test('Scheduled scope filters follow-ups by destination workspace, keeps a hidde
     assert.ok(nodesByClass(tree, 'dsm-fu-card').some(node => node.props['data-followup-id'] === 'fu-immediate'))
   } finally {
     page.cleanup()
+  }
+})
+
+test('Scheduled page opens Edit on a waiting row, upserts conflict rows, retries with the fresh version, and reports non-waiting rows', async () => {
+  {
+    const original = makeFollowupRow({ id: 'fu-page-edit', status: 'waiting', text: 'Original page draft.' })
+    const serverChanged = { ...original, text: 'Changed elsewhere.', updatedAt: '2026-11-15T07:00:05.000Z' }
+    const saved = { ...serverChanged, text: 'My page draft.', updatedAt: '2026-11-15T07:00:09.000Z' }
+    const page = await setupPage({ followupRows: [original] })
+    try {
+      let tree = await page.settle()
+      const editButton = findButtonByText(tree, page.en['followups.edit'])
+      assert.ok(editButton !== undefined, 'waiting page card has Edit')
+      editButton.props.onClick()
+      tree = page.hooks.rerender()
+      let dialog = findElementOfType(tree, page.internals.FollowupDialog)
+      assert.ok(dialog !== null && dialog.props.editRow.id === original.id, 'Edit opens the dialog in edit mode')
+      assert.ok(findNodeByText(tree, page.en['followups.editTitle']))
+      const listCallsBefore = page.state.followupListUrls.length
+      dialog.props.onEditConflict(serverChanged)
+      tree = page.hooks.rerender()
+      assert.equal(page.internals.followupState.items.find(row => row.id === original.id).updatedAt, serverChanged.updatedAt,
+        'conflict upserts the returned current row into the store')
+      dialog = findElementOfType(tree, page.internals.FollowupDialog)
+      assert.ok(dialog !== null, 'waiting conflict keeps the editor open; the dialog owns its draft')
+      assert.equal(page.state.followupListUrls.length, listCallsBefore, 'waiting conflict relies on the upserted row until the next refresh')
+      page.state.followupRows = [saved]
+      dialog.props.onUpdated(saved)
+      tree = await page.settle()
+      assert.equal(findElementOfType(tree, page.internals.FollowupDialog), null, 'success closes the edit dialog')
+      assert.equal(page.internals.followupState.items.find(row => row.id === original.id).text, 'My page draft.')
+      assert.ok(findNodeByText(tree, page.en['followups.noticeUpdated']))
+      assert.ok(page.state.followupListUrls.length > listCallsBefore, 'success refreshes the list')
+    } finally {
+      page.cleanup()
+    }
+  }
+  {
+    const original = makeFollowupRow({ id: 'fu-page-gone', status: 'waiting', text: 'Waiting draft.' })
+    const firing = { ...original, status: 'firing', text: 'Waiting draft.', updatedAt: '2026-11-15T07:00:05.000Z' }
+    const page = await setupPage({ followupRows: [original] })
+    try {
+      let tree = await page.settle()
+      findButtonByText(tree, page.en['followups.edit']).props.onClick()
+      tree = page.hooks.rerender()
+      const dialog = findElementOfType(tree, page.internals.FollowupDialog)
+      assert.ok(dialog !== null)
+      const listCallsBefore = page.state.followupListUrls.length
+      page.state.followupRows = [firing]
+      dialog.props.onEditConflict(firing)
+      tree = await page.settle()
+      assert.equal(findNodeByText(tree, page.en['followups.editTitle']), undefined, 'non-waiting conflict closes the editor')
+      assert.equal(page.internals.followupState.items.find(row => row.id === original.id).status, 'firing')
+      assert.ok(findNodeByText(tree, page.en['followups.noticeEditEnded']))
+      assert.ok(page.state.followupListUrls.length > listCallsBefore, 'non-waiting conflict refreshes the list')
+    } finally {
+      page.cleanup()
+    }
   }
 })

@@ -217,11 +217,20 @@ trigger, not a schedule or a promise that the work succeeded.
 - **Timing and action.** The dialog explains which session is watched, whether it may start soon,
   where the new session goes and that no chat history is copied. **Queuing…** locks duplicate
   submits. A failed save keeps the full draft. Closing a dirty draft asks before discarding.
+- **Edit while waiting.** A waiting row offers **Edit** beside **Cancel**. The edit dialog prefills
+  the message, destination workspace and existing attachments; the watched source is shown
+  read-only. Text, destination and attachments (remove existing refs, or add images/files through
+  the same attach, paste, drop and upload paths) can change until the follow-up leaves `waiting`.
+  Saving updates the same record in place with the same id, execution id and proposed session id,
+  keeps the original create digest and observer/timer state, and never starts a session by itself.
+  Base64 is sent only for newly added images. A stale edit returns the current row: if it is still
+  waiting the draft stays visible with a higher version and requires a second deliberate **Save**;
+  if it already fired or was cancelled the dialog closes and reports that it is no longer editable.
 - **Rows and states.** Active and failed follow-ups sit above the existing day groups, filtered by
   **destination workspace**. **Open source** opens the watched conversation without changing it.
   **Cancel** asks inline (**Keep waiting** / **Cancel follow-up**) and never stops the source or
   deletes a conversation. Once claimed, the row reads **Starting the new session…** and cannot be
-  cancelled. **New session · Message accepted** means the destination accepted the prompt, not that
+  edited or cancelled. **New session · Message accepted** means the destination accepted the prompt, not that
   its model turn finished. **Retry** appears only when replay is safe; an ambiguous delivery offers
   **Review** and never blindly resends. **Dismiss** removes only the failed list row.
 - **Opening and history.** Accepted and cancelled follow-ups stay in a collapsed **Recent
@@ -234,7 +243,9 @@ trigger, not a schedule or a promise that the work succeeded.
 The Host stores follow-ups in the isolated domain `dsh_scheduled_message_followups` (version 1,
 table `followups`); existing scheduled-message storage and old clients are untouched. Routes below
 `/api/dsh-scheduled-message` are `GET /followups/sources`, `POST /followups/create`,
-`GET /followups/list`, and `POST /followups/cancel`, `/followups/retry`, `/followups/dismiss`.
+`GET /followups/list`, `POST /followups/update` (`{ id, updatedAt, text?, targetWorkspaceId?,
+addImages?, addFileIds?, removeAttachmentIds? }`), `GET /followups/thumb?id=<recordId>&attachmentId=<id>`,
+and `POST /followups/cancel`, `/followups/retry`, `/followups/dismiss`.
 **Clear history** from this client explicitly opts in to removing settled follow-ups in the same
 scope; old requests still clear only timed messages. Only `started` and `cancelled` follow-ups are
 clearable or age-pruned after seven days; failed rows stay until resolved or dismissed.
@@ -306,6 +317,12 @@ npm run check     # static gates
 ```
 
 ## Status
+
+**0.0.1 (GitHub testing build; not yet published to npm):** waiting follow-ups can now be edited
+in place — text, destination workspace, and attachments — without cancelling or recreating the
+record. Existing refs can be removed, new images/files use the normal attach/paste/drop/upload
+flows, and optimistic-concurrency conflicts preserve the draft for a deliberate retry. The source
+session stays fixed. All automated core, client, timed-Host, follow-up-Host and static checks pass.
 
 **0.7.1 (patch release):** the **Follow-up sessions** feature described
 above remains implemented, and the timed **Schedule message** dialog now revalidates its destination

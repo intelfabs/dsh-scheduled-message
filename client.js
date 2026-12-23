@@ -1736,6 +1736,182 @@ function validateFollowupCreate(payload, nowMs) {
   return { ok: true, value: { ...normalized, submissionDigest: followupDigest(normalized) } }
 }
 
+const FOLLOWUP_EDIT_FIELDS = new Set([
+  'id', 'updatedAt', 'text', 'targetWorkspaceId', 'addImages', 'addFileIds', 'removeAttachmentIds',
+])
+
+function followupIdList(value) {
+  if (!Array.isArray(value)) return null
+  const ids = []
+  for (const entry of value) {
+    const id = followupTrimmedId(entry)
+    if (id === undefined) return null
+    if (!ids.includes(id)) ids.push(id)
+  }
+  return ids
+}
+
+/**
+ * Validate and normalize one edit to a waiting follow-up.
+ *
+ * This is the request half of the edit validator: it checks the optimistic
+ * version, allows only changed message fields and returns new inline images /
+ * staging ids for the Host to resolve. It is pure and never touches stored
+ * identity, status, timing or delivery fields. An empty final message can only
+ * be judged after the edit is merged, which {@link mergeFollowupEdit} does.
+ * @param payload - untrusted request body for `POST /followups/update`.
+ * @returns normalized changes, or `{ ok: false, code, message }`.
+ */
+function validateFollowupEdit(payload) {
+  const fail = (code, message) => ({ ok: false, code, message })
+  if (!isPlainObject(payload)) return fail('invalid-request', 'The request body must be an object.')
+  for (const key of Object.keys(payload)) {
+    if (!FOLLOWUP_EDIT_FIELDS.has(key)) {
+      return fail('invalid-request', 'Unknown follow-up edit field: ' + key)
+    }
+  }
+  const id = followupUuid(payload.id)
+  if (id === undefined) return fail('invalid-id', 'id must be a UUID.')
+  if (typeof payload.updatedAt !== 'string' || !ISO_INSTANT.test(payload.updatedAt)
+    || !Number.isFinite(Date.parse(payload.updatedAt))) {
+    return fail('invalid-request', 'updatedAt must be the record version you loaded.')
+  }
+  const value = { id, updatedAt: payload.updatedAt }
+  let changes = 0
+
+  if (payload.text !== undefined) {
+    if (typeof payload.text !== 'string') return fail('invalid-text', 'text must be a string.')
+    if (payload.text.length > MAX_TEXT_CHARS) {
+      return fail('text-too-long', 'A message may carry at most ' + MAX_TEXT_CHARS + ' characters.')
+    }
+    value.text = payload.text.trim()
+    changes += 1
+  }
+
+  if (payload.targetWorkspaceId !== undefined) {
+    const targetWorkspaceId = followupTrimmedId(payload.targetWorkspaceId)
+    if (targetWorkspaceId === undefined) {
+      return fail('invalid-target-workspace-id', 'targetWorkspaceId must be a concrete workspace id.')
+    }
+    value.targetWorkspaceId = targetWorkspaceId
+    changes += 1
+  }
+
+  if (payload.addImages !== undefined) {
+    const checked = checkContent({ images: payload.addImages }, {})
+    if (!checked.ok) return fail(checked.code, checked.message)
+    if (checked.value.images.length > 0) {
+      value.addImages = checked.value.images
+      changes += 1
+    }
+  }
+
+  if (payload.addFileIds !== undefined) {
+    const ids = followupIdList(payload.addFileIds)
+    if (ids === null) {
+      return fail('invalid-files', 'addFileIds must be an array of staged file id strings.')
+    }
+    if (ids.length > 0) {
+      value.addFileIds = ids
+      changes += 1
+    }
+  }
+
+  if (payload.removeAttachmentIds !== undefined) {
+    const ids = followupIdList(payload.removeAttachmentIds)
+    if (ids === null) {
+      return fail('invalid-attachment-ids', 'removeAttachmentIds must be an array of attachment id strings.')
+    }
+    if (ids.length > 0) {
+      value.removeAttachmentIds = ids
+      changes += 1
+    }
+  }
+
+  if (changes === 0) {
+    return fail('nothing-to-update', 'Change the message, destination or attachments first.')
+  }
+  return { ok: true, value }
+}
+
+/**
+ * Merge a validated edit onto a waiting follow-up and validate the whole result.
+ *
+ * `additions.images` are durable refs returned by saving `edit.addImages`;
+ * `additions.files` are durable refs for `edit.addFileIds` (an already stored
+ * file may reuse its existing ref). Removed ids only drop refs from this
+ * record. Every identity, digest, status and timing field is copied from the
+ * current record, and `updatedAt` is left for the Host's guarded write to
+ * advance. Pure: neither input nor additions are mutated.
+ * @param current - stored follow-up record being edited.
+ * @param edit - value returned by {@link validateFollowupEdit}.
+ * @param additions - resolved `{ images, files }` durable refs for the request.
+ * @returns `{ ok: true, value }` with the merged candidate, or a stable error.
+ */
+function mergeFollowupEdit(current, edit, additions = {}) {
+  const fail = (code, message, extra = {}) => ({ ok: false, code, message, ...extra })
+  let base
+  try {
+    base = parseFollowupRecord(current)
+  } catch (error) {
+    return fail('invalid-record', 'The current record is invalid: ' + followupErrorText(error))
+  }
+  const checked = validateFollowupEdit(edit)
+  if (!checked.ok) return checked
+  const normalized = checked.value
+  if (normalized.id !== base.id) return fail('invalid-id', 'An edit cannot change the follow-up id.')
+  if (normalized.updatedAt !== base.updatedAt) {
+    return fail('conflict', 'The follow-up changed since it was loaded.', { current: base })
+  }
+
+  const resolved = isPlainObject(additions) ? additions : {}
+  const addedImages = normalized.addImages === undefined
+    ? []
+    : (Array.isArray(resolved.images) ? resolved.images : [])
+  if (normalized.addImages !== undefined && addedImages.length !== normalized.addImages.length) {
+    return fail('invalid-images', 'Every new image needs one saved attachment ref.')
+  }
+  let addedFiles = normalized.addFileIds === undefined
+    ? []
+    : (Array.isArray(resolved.files) ? resolved.files : [])
+  if (normalized.addFileIds !== undefined && addedFiles.length !== normalized.addFileIds.length) {
+    return fail('invalid-files', 'Every new staged file needs one resolved attachment ref.')
+  }
+
+  const removing = new Set(normalized.removeAttachmentIds ?? [])
+  const images = [...base.images, ...addedImages]
+    .filter(ref => !removing.has(ref.attachmentId))
+  let files = [...base.files]
+  for (const ref of addedFiles) {
+    // Adding a file id already on the record reuses that ref instead of
+    // producing a duplicate attachment chip.
+    if (!isPlainObject(ref) || typeof ref.attachmentId !== 'string') {
+      return fail('invalid-files', 'Resolved file refs need an attachmentId.')
+    }
+    if (!files.some(existing => existing.attachmentId === ref.attachmentId)) {
+      files.push({ ...ref })
+    }
+  }
+  files = files.filter(ref => !removing.has(ref.attachmentId))
+
+  const candidate = {
+    ...base,
+    ...(normalized.text === undefined ? {} : { text: normalized.text }),
+    ...(normalized.targetWorkspaceId === undefined ? {} : { targetWorkspaceId: normalized.targetWorkspaceId }),
+    images,
+    files,
+  }
+  const content = validateMerged(candidate)
+  if (!content.ok) return { ok: false, code: content.code, message: content.message }
+  try {
+    return { ok: true, value: parseFollowupRecord(candidate) }
+  } catch (error) {
+    const text = followupErrorText(error)
+    const code = /images/.test(text) ? 'invalid-images' : (/files/.test(text) ? 'invalid-files' : 'invalid-record')
+    return fail(code, 'The edit produced an invalid follow-up: ' + text)
+  }
+}
+
 function normalizedFollowupRefs(refs, key) {
   if (refs === undefined || refs === null) return []
   if (!Array.isArray(refs)) throw new Error(key + ' must be an array')
@@ -2434,7 +2610,7 @@ function followupAttachmentSummary(record) {
   return { count, imageCount, fileCount, labelKind }
 }
 
-return { NS, DOMAIN_NAME, MIN_LEAD_MS, MAX_TEXT_CHARS, MAX_IMAGES, MAX_PENDING, MAX_TITLE_CHARS, MAX_TIMER_DELAY_MS, LATE_THRESHOLD_MS, RETENTION_MS, DOMAIN_VERSION, COMPATIBLE_VERSIONS, RECORD_STATUSES, MAX_ERROR_CHARS, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGE_BYTES, SENT_WINDOW_MS, CONFLICT_WINDOW_MS, REPEAT_FREQUENCIES, CONTINUE_PROMPT, AUTO_CONTINUE_CHOICES, AUTO_CONTINUE_MAX_CAP, AUTO_CONTINUE_FAILURE_CODES, AUTO_CONTINUE_DELAYS_MS, AUTO_CONTINUE_STATES, pad2, toMeridiem, to24Hour, formatClock, parseLocalDate, isValidTimeZone, localParts, zoneOffsetMs, wallClockToInstant, buildRrule, skipsShortMonths, summariseTitle, validateCreateRequest, migrateRecord, parseRecord, nextUpdatedAt, resolveSessionId, validateTarget, estimateBase64Bytes, checkMessageContent, validateMessageContent, validateMerged, validateUpdateRequest, isAutoContinueFailure, autoContinueRetryDelayMs, autoContinueUnresolved, earliestAutoContinue, earliestPending, timerDelay, isLate, pruneTargets, historyTargets, pendingSummary, dayLabel, sortPendingRecords, sameConversationConflict, groupRecords, countPending, describeDue, describeZone, DEEPSEEK_PEAK_UTC_MINUTES, isDeepSeekPeak, isDeepSeekModel, describePeakWindows, deepSeekPeakNotice, FOLLOWUP_DOMAIN_NAME, FOLLOWUP_DOMAIN_VERSION, FOLLOWUP_TABLE, FOLLOWUP_STATUSES, FOLLOWUP_STABILITY_WINDOW_MS, FOLLOWUP_MAX_PENDING, FOLLOWUP_HISTORY_MS, FOLLOWUP_RETENTION_MS, FOLLOWUP_MAX_ERROR_CHARS, FOLLOWUP_REQUEST_PREFIX, FOLLOWUP_MAX_FAILURE_CODE_CHARS, FOLLOWUP_ACTIONS, followupDigest, followupProposedSessionId, followupRequestId, validateFollowupCreate, parseFollowupRecord, parseFollowupRecordSafe, mintFollowupRecord, transitionFollowup, followupShortId, followupSourceEligible, followupSourceTitle, followupSourceRow, followupRecentSources, followupSearchSources, followupTitleNeedsId, followupWorkspaceLabel, isFollowupPending, isFollowupHistoryEligible, isFollowupClearable, followupClearable, followupPruneTargets, followupAttachmentSummary }
+return { NS, DOMAIN_NAME, MIN_LEAD_MS, MAX_TEXT_CHARS, MAX_IMAGES, MAX_PENDING, MAX_TITLE_CHARS, MAX_TIMER_DELAY_MS, LATE_THRESHOLD_MS, RETENTION_MS, DOMAIN_VERSION, COMPATIBLE_VERSIONS, RECORD_STATUSES, MAX_ERROR_CHARS, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGE_BYTES, SENT_WINDOW_MS, CONFLICT_WINDOW_MS, REPEAT_FREQUENCIES, CONTINUE_PROMPT, AUTO_CONTINUE_CHOICES, AUTO_CONTINUE_MAX_CAP, AUTO_CONTINUE_FAILURE_CODES, AUTO_CONTINUE_DELAYS_MS, AUTO_CONTINUE_STATES, pad2, toMeridiem, to24Hour, formatClock, parseLocalDate, isValidTimeZone, localParts, zoneOffsetMs, wallClockToInstant, buildRrule, skipsShortMonths, summariseTitle, validateCreateRequest, migrateRecord, parseRecord, nextUpdatedAt, resolveSessionId, validateTarget, estimateBase64Bytes, checkMessageContent, validateMessageContent, validateMerged, validateUpdateRequest, isAutoContinueFailure, autoContinueRetryDelayMs, autoContinueUnresolved, earliestAutoContinue, earliestPending, timerDelay, isLate, pruneTargets, historyTargets, pendingSummary, dayLabel, sortPendingRecords, sameConversationConflict, groupRecords, countPending, describeDue, describeZone, DEEPSEEK_PEAK_UTC_MINUTES, isDeepSeekPeak, isDeepSeekModel, describePeakWindows, deepSeekPeakNotice, FOLLOWUP_DOMAIN_NAME, FOLLOWUP_DOMAIN_VERSION, FOLLOWUP_TABLE, FOLLOWUP_STATUSES, FOLLOWUP_STABILITY_WINDOW_MS, FOLLOWUP_MAX_PENDING, FOLLOWUP_HISTORY_MS, FOLLOWUP_RETENTION_MS, FOLLOWUP_MAX_ERROR_CHARS, FOLLOWUP_REQUEST_PREFIX, FOLLOWUP_MAX_FAILURE_CODE_CHARS, FOLLOWUP_ACTIONS, followupDigest, followupProposedSessionId, followupRequestId, validateFollowupCreate, validateFollowupEdit, mergeFollowupEdit, parseFollowupRecord, parseFollowupRecordSafe, mintFollowupRecord, transitionFollowup, followupShortId, followupSourceEligible, followupSourceTitle, followupSourceRow, followupRecentSources, followupSearchSources, followupTitleNeedsId, followupWorkspaceLabel, isFollowupPending, isFollowupHistoryEligible, isFollowupClearable, followupClearable, followupPruneTargets, followupAttachmentSummary }
 })()
 
 const EN = {
@@ -2641,6 +2817,9 @@ const EN = {
   "panel.followupMany": "{count} follow-ups",
   "followups.queueNew": "+ Queue new session",
   "followups.dialogTitle": "Queue new session",
+  "followups.edit": "Edit",
+  "followups.editTitle": "Edit follow-up",
+  "followups.editSourceFixed": "The watched source session can’t be changed.",
   "followups.sourceLabel": "After this session finishes",
   "followups.change": "Change",
   "followups.chooseSession": "Choose a session",
@@ -2673,6 +2852,7 @@ const EN = {
   "followups.attach": "Attach",
   "followups.historyNotCopied": "The previous chat won’t be copied.",
   "followups.uploadsPending": "Wait for uploads to finish, or remove them before queuing.",
+  "followups.editUploadsPending": "Wait for uploads to finish, or remove them before saving.",
   "followups.attachmentsExpired": "One or more attachments expired. Remove them and attach them again.",
   "followups.attachmentExpiredChip": "Expired — remove and attach again",
   "followups.contentEmpty": "Write a message or attach a file.",
@@ -2686,8 +2866,12 @@ const EN = {
   "followups.timing.unknown": "If this session has finished, the new one can start right away.",
   "followups.submit": "Queue new session",
   "followups.queuing": "Queuing…",
+  "followups.saveChanges": "Save changes",
+  "followups.savingChanges": "Saving changes…",
+  "followups.editConflict": "This follow-up changed in another tab. Review the updated row, then save again to apply your draft.",
   "followups.discardTitle": "Discard this draft?",
   "followups.discardBody": "Your message and attachments won’t be queued.",
+  "followups.editDiscardBody": "Your changes to this follow-up won’t be saved.",
   "followups.discardYes": "Discard",
   "followups.discardNo": "Keep editing",
   "followups.error.empty": "Type a message or attach something first.",
@@ -2701,7 +2885,10 @@ const EN = {
   "followups.error.unknownFile": "One of the files is no longer available. Remove it and attach it again.",
   "followups.error.tooManyImages": "A message can carry at most 10 images.",
   "followups.error.invalidImages": "One of the images couldn’t be stored. Remove it and try again.",
+  "followups.error.invalidFiles": "One of the files couldn’t be accepted. Attach it again.",
+  "followups.error.invalidAttachmentIds": "One of the attachments couldn’t be removed.",
   "followups.error.textTooLong": "That message is too long. Shorten it and try again.",
+  "followups.error.nothingToUpdate": "Change the message, destination or attachments first.",
   "followups.error.tooManyPending": "Too many follow-ups are already waiting. Wait for one to finish or cancel one.",
   "followups.error.conflict": "This draft changed in another tab. Review it and try again.",
   "followups.error.notWaiting": "That follow-up is no longer waiting.",
@@ -2757,6 +2944,8 @@ const EN = {
   "followups.copyFailed": "Couldn’t copy the session ID. Select it and copy manually.",
   "followups.noSessionToOpen": "No session is available to open.",
   "followups.noticeQueued": "Follow-up queued.",
+  "followups.noticeUpdated": "Follow-up updated.",
+  "followups.noticeEditEnded": "This follow-up already started or changed, so it can no longer be edited.",
   "followups.noticeQueuedArmed": "Stay here to open it automatically.",
   "followups.noticeQueuedHidden": "Queued in {workspace}",
   "followups.viewAll": "View all",
@@ -2978,6 +3167,9 @@ const ZH = {
   "panel.followupMany": "{count} 条后续会话",
   "followups.queueNew": "+ 预约新会话",
   "followups.dialogTitle": "预约新会话",
+  "followups.edit": "编辑",
+  "followups.editTitle": "编辑后续会话",
+  "followups.editSourceFixed": "要等待的源会话不可更改。",
   "followups.sourceLabel": "在此会话结束后",
   "followups.change": "更换",
   "followups.chooseSession": "选择会话",
@@ -3010,6 +3202,7 @@ const ZH = {
   "followups.attach": "添加附件",
   "followups.historyNotCopied": "之前的聊天记录不会被复制。",
   "followups.uploadsPending": "请等待上传完成，或移除附件后再排队。",
+  "followups.editUploadsPending": "请等待上传完成，或移除附件后再保存。",
   "followups.attachmentsExpired": "有附件已过期，请移除后重新添加。",
   "followups.attachmentExpiredChip": "已过期——请移除后重新添加",
   "followups.contentEmpty": "请输入消息或添加附件。",
@@ -3023,8 +3216,12 @@ const ZH = {
   "followups.timing.unknown": "如果此会话已经结束，新会话可以立即启动。",
   "followups.submit": "预约新会话",
   "followups.queuing": "正在排队…",
+  "followups.saveChanges": "保存更改",
+  "followups.savingChanges": "正在保存更改…",
+  "followups.editConflict": "这条后续会话在另一个标签页中发生了变化。请核对最新内容，再次保存以应用你的草稿。",
   "followups.discardTitle": "放弃这份草稿？",
   "followups.discardBody": "消息和附件都不会被排队。",
+  "followups.editDiscardBody": "你对这条后续会话的修改不会保存。",
   "followups.discardYes": "放弃",
   "followups.discardNo": "继续编辑",
   "followups.error.empty": "请先输入内容或添加附件。",
@@ -3038,7 +3235,10 @@ const ZH = {
   "followups.error.unknownFile": "其中一个文件已不可用，请移除后重新添加。",
   "followups.error.tooManyImages": "每条消息最多 10 张图片。",
   "followups.error.invalidImages": "其中一张图片无法保存，请移除后重试。",
+  "followups.error.invalidFiles": "其中一个文件无法被接受，请重新添加。",
+  "followups.error.invalidAttachmentIds": "其中一个附件无法移除。",
   "followups.error.textTooLong": "消息太长了，请缩短后重试。",
+  "followups.error.nothingToUpdate": "请先修改消息、目标工作区或附件。",
   "followups.error.tooManyPending": "等待中的后续会话太多了，请等待完成或取消一个。",
   "followups.error.conflict": "这份草稿在另一个标签页中发生了变化，请检查后重试。",
   "followups.error.notWaiting": "这条后续会话已不在等待中。",
@@ -3094,6 +3294,8 @@ const ZH = {
   "followups.copyFailed": "无法复制会话 ID，请手动选择并复制。",
   "followups.noSessionToOpen": "没有可打开的会话。",
   "followups.noticeQueued": "后续会话已排队。",
+  "followups.noticeUpdated": "后续会话已更新。",
+  "followups.noticeEditEnded": "这条后续会话已经启动或发生变化，无法再编辑。",
   "followups.noticeQueuedArmed": "留在这里，新会话就绪后会自动打开。",
   "followups.noticeQueuedHidden": "已排入 {workspace}",
   "followups.viewAll": "查看全部",
@@ -3208,7 +3410,10 @@ function createClientPlugin(require) {
     'unknown-receipt': 'followups.error.unknownFile',
     'too-many-images': 'followups.error.tooManyImages',
     'invalid-images': 'followups.error.invalidImages',
+    'invalid-files': 'followups.error.invalidFiles',
+    'invalid-attachment-ids': 'followups.error.invalidAttachmentIds',
     'text-too-long': 'followups.error.textTooLong',
+    'nothing-to-update': 'followups.error.nothingToUpdate',
     'too-many-pending': 'followups.error.tooManyPending',
     conflict: 'followups.error.conflict',
     'not-waiting': 'followups.error.notWaiting',
@@ -4558,6 +4763,10 @@ function createClientPlugin(require) {
     return API + '/thumb?id=' + encodeURIComponent(recordId) + '&attachmentId=' + encodeURIComponent(attachmentId)
   }
 
+  function followupThumbUrl(recordId, attachmentId) {
+    return API + '/followups/thumb?id=' + encodeURIComponent(recordId) + '&attachmentId=' + encodeURIComponent(attachmentId)
+  }
+
   /** Read one pasted or dropped image as a data URL, for \`addImages\`. */
   function readAsDataUrl(file) {
     return new Promise((resolve, reject) => {
@@ -4887,6 +5096,7 @@ function createClientPlugin(require) {
     const actions = {
       openSource: typeof row?.sourceSessionId === 'string' && row.sourceSessionId.length > 0,
       cancel: status === 'waiting',
+      edit: status === 'waiting',
       retry: status === 'failed' && recovery === 'retry',
       review: status === 'failed' && recovery === 'review',
       dismiss: status === 'failed',
@@ -4928,7 +5138,7 @@ function createClientPlugin(require) {
       return { status, kind: 'recent', key: 'followups.status.started', params: {}, detail: null, tone: 'done', actions }
     }
     if (status === 'cancelled') {
-      return { status, kind: 'recent', key: 'followups.status.cancelled', params: {}, detail: null, tone: 'muted', actions: { ...actions, openSource: false, cancel: false, retry: false, review: false, dismiss: false, open: false } }
+      return { status, kind: 'recent', key: 'followups.status.cancelled', params: {}, detail: null, tone: 'muted', actions: { ...actions, openSource: false, cancel: false, edit: false, retry: false, review: false, dismiss: false, open: false } }
     }
     return { status, kind: 'active', key: 'followups.status.unknown', params: {}, detail: null, tone: 'muted', actions }
   }
@@ -5054,6 +5264,153 @@ function createClientPlugin(require) {
         .map(file => file.fileId),
       timeZone: typeof input?.timeZone === 'string' && input.timeZone.length > 0 ? input.timeZone : 'UTC',
     }
+  }
+
+  /**
+   * Build the minimal edit payload for one waiting follow-up.
+   *
+   * Existing images and files stay durable refs and are never resent as base64.
+   * New images/files are sent as additions; removed ids name only existing refs
+   * from the loaded row. Returns null when no field would change, so a Save
+   * with nothing to do can be disabled and the Host never gets a no-op edit.
+   */
+  function followupEditPayload(row, input) {
+    if (row === null || row === undefined || typeof row.id !== 'string' || row.id.length === 0) return null
+    if (typeof row.updatedAt !== 'string' || row.updatedAt.length === 0) return null
+    const version = typeof input?.version === 'string' && input.version.length > 0 ? input.version : row.updatedAt
+    const payload = { id: row.id, updatedAt: version }
+    let changes = 0
+
+    const baseText = typeof row.text === 'string' ? row.text : ''
+    const nextText = typeof input?.text === 'string' ? input.text.trim() : baseText
+    if (nextText !== baseText) {
+      payload.text = nextText
+      changes += 1
+    }
+
+    const nextTarget = typeof input?.targetWorkspaceId === 'string' ? input.targetWorkspaceId.trim() : ''
+    if (nextTarget.length > 0 && nextTarget !== row.targetWorkspaceId) {
+      payload.targetWorkspaceId = nextTarget
+      changes += 1
+    }
+
+    const images = Array.isArray(input?.images) ? input.images : []
+    if (images.length > 0) {
+      payload.addImages = images.map(image => ({
+        data: image.data,
+        mediaType: image.mediaType,
+        ...(typeof image.name === 'string' && image.name.length > 0 ? { name: image.name } : {}),
+      }))
+      changes += 1
+    }
+
+    const files = Array.isArray(input?.files) ? input.files : []
+    const fileIds = []
+    for (const file of files) {
+      if (file === null || file === undefined || typeof file.fileId !== 'string' || file.fileId.length === 0) continue
+      if (file.expired === true || fileIds.includes(file.fileId)) continue
+      fileIds.push(file.fileId)
+    }
+    if (fileIds.length > 0) {
+      payload.addFileIds = fileIds
+      changes += 1
+    }
+
+    const existingIds = new Set()
+    for (const ref of [
+      ...(Array.isArray(row.images) ? row.images : []),
+      ...(Array.isArray(row.files) ? row.files : []),
+    ]) {
+      if (ref !== null && ref !== undefined && typeof ref.attachmentId === 'string' && ref.attachmentId.length > 0) {
+        existingIds.add(ref.attachmentId)
+      }
+    }
+    const removed = []
+    for (const attachmentId of Array.isArray(input?.removedAttachmentIds) ? input.removedAttachmentIds : []) {
+      if (existingIds.has(attachmentId) && !removed.includes(attachmentId)) removed.push(attachmentId)
+    }
+    if (removed.length > 0) {
+      payload.removeAttachmentIds = removed
+      changes += 1
+    }
+
+    return changes > 0 ? payload : null
+  }
+
+  /** Pure save readiness for the edit dialog's current draft. */
+  function followupEditState(input) {
+    const row = input?.row
+    if (row === null || row === undefined || typeof row.id !== 'string' || row.status !== 'waiting') {
+      return {
+        canSubmit: false,
+        payload: null,
+        destWorkspaceId: null,
+        destWorkspace: null,
+        destProblem: 'followups.destMissing',
+        uploadProblem: null,
+        contentProblem: null,
+      }
+    }
+    const workspaces = Array.isArray(input?.workspaces) ? input.workspaces : []
+    const targetId = typeof input?.targetWorkspaceId === 'string' && input.targetWorkspaceId.length > 0
+      ? input.targetWorkspaceId
+      : null
+    const destWorkspace = targetId === null ? null : findWorkspaceById(workspaces, targetId)
+    let destProblem = null
+    if (targetId === null) destProblem = 'followups.destChoose'
+    else if (destWorkspace === null && input?.workspacesLoading !== true) destProblem = 'followups.destMissing'
+
+    const removed = Array.isArray(input?.removedAttachmentIds) ? input.removedAttachmentIds : []
+    const existingImages = (Array.isArray(row.images) ? row.images : [])
+      .filter(ref => ref !== null && ref !== undefined && !removed.includes(ref.attachmentId))
+    const existingFiles = (Array.isArray(row.files) ? row.files : [])
+      .filter(ref => ref !== null && ref !== undefined && !removed.includes(ref.attachmentId))
+    const images = Array.isArray(input?.images) ? input.images : []
+    const files = Array.isArray(input?.files) ? input.files : []
+    const uploads = Array.isArray(input?.uploads) ? input.uploads : []
+    const validFiles = files.filter(file => file !== null && file !== undefined
+      && typeof file.fileId === 'string' && file.fileId.length > 0 && file.expired !== true)
+    const expired = files.some(file => file !== null && file !== undefined && file.expired === true)
+    const uploadProblem = expired
+      ? 'followups.attachmentsExpired'
+      : (uploads.length > 0 ? 'followups.editUploadsPending' : null)
+    const hasText = typeof input?.text === 'string' && input.text.trim().length > 0
+    const hasAttachment = existingImages.length + existingFiles.length + images.length + validFiles.length > 0
+    const contentProblem = hasText || hasAttachment ? null : 'followups.contentEmpty'
+    const payload = followupEditPayload(row, {
+      version: input?.version,
+      text: input?.text,
+      targetWorkspaceId: targetId ?? '',
+      images,
+      files,
+      removedAttachmentIds: removed,
+    })
+    const canSubmit = input?.busy !== true && destWorkspace !== null
+      && destProblem === null && uploadProblem === null && contentProblem === null
+      && payload !== null
+    return {
+      canSubmit,
+      payload,
+      destWorkspaceId: destWorkspace === null ? null : destWorkspace.id,
+      destWorkspace,
+      destProblem,
+      uploadProblem,
+      contentProblem,
+    }
+  }
+
+  /** Whether closing the edit dialog would throw away an unsaved local change. */
+  function followupEditDirty(row, input) {
+    if (row === null || row === undefined) return false
+    if ((typeof input?.text === 'string' ? input.text : '') !== (typeof row.text === 'string' ? row.text : '')) return true
+    const target = typeof input?.targetWorkspaceId === 'string' ? input.targetWorkspaceId : null
+    if (target !== row.targetWorkspaceId) return true
+    if ((Array.isArray(input?.images) ? input.images.length : 0) > 0) return true
+    if ((Array.isArray(input?.files) ? input.files.length : 0) > 0) return true
+    if ((Array.isArray(input?.uploads) ? input.uploads.length : 0) > 0) return true
+    const removed = Array.isArray(input?.removedAttachmentIds) ? input.removedAttachmentIds : []
+    if (removed.some(id => [...(row.images ?? []), ...(row.files ?? [])].some(ref => ref?.attachmentId === id))) return true
+    return false
   }
 
   /** Client UUID for one unchanged draft; reused across retries of that draft. */
@@ -6545,6 +6902,7 @@ function createClientPlugin(require) {
     // Follow-up UI state. Dialog drafts live inside FollowupDialog; the page
     // keeps only row actions, notices and the in-memory auto-open intent.
     const [dialogOpen, setDialogOpen] = useState(false)
+    const [editingFollowup, setEditingFollowup] = useState(null)
     const [followupBusyId, setFollowupBusyId] = useState(null)
     const [cancelConfirmId, setCancelConfirmId] = useState(null)
     const [recentOpen, setRecentOpen] = useState(false)
@@ -6566,7 +6924,7 @@ function createClientPlugin(require) {
       ? { kind: 'workspace', workspaceId: workspaceFilter.workspaceId }
       : { kind: 'all' }
     const scopeKey = effectiveScope.kind === 'workspace' ? 'workspace:' + effectiveScope.workspaceId : 'all'
-    dialogOpenRef.current = dialogOpen
+    dialogOpenRef.current = dialogOpen || editingFollowup !== null
     editingRef.current = editing
     confirmClearRef.current = confirmClear
     scopeRef.current = scopeKey
@@ -6902,11 +7260,40 @@ function createClientPlugin(require) {
     const openFollowupDialog = () => {
       dropAutoOpen()
       setCancelConfirmId(null)
+      setEditingFollowup(null)
       setDialogOpenTracked(true)
     }
 
     const closeFollowupDialog = () => {
       setDialogOpenTracked(false)
+    }
+
+    const openFollowupEdit = (row) => {
+      if (row === null || row === undefined || typeof row.id !== 'string' || row.status !== 'waiting') return
+      dropAutoOpen()
+      setCancelConfirmId(null)
+      setFollowupNotice(null)
+      setDialogOpenTracked(false)
+      setEditingFollowup(row)
+    }
+
+    const closeFollowupEdit = () => {
+      setEditingFollowup(null)
+    }
+
+    const handleFollowupUpdated = (row) => {
+      setEditingFollowup(null)
+      if (row !== null && row !== undefined && typeof row.id === 'string') upsertFollowup(row)
+      setFollowupNotice({ type: 'text', text: t('followups.noticeUpdated') })
+      refreshFollowupsNow()
+    }
+
+    const handleFollowupEditConflict = (current) => {
+      if (current !== null && current !== undefined && typeof current.id === 'string') upsertFollowup(current)
+      if (current !== null && current !== undefined && current.status === 'waiting') return
+      setEditingFollowup(null)
+      setFollowupNotice({ type: 'text', text: t('followups.noticeEditEnded') })
+      refreshFollowupsNow()
     }
 
     const handleFollowupCreated = (row, info) => {
@@ -7003,6 +7390,7 @@ function createClientPlugin(require) {
         dropAutoOpen()
         openKnownSession(target?.sourceSessionId)
       },
+      onEdit: (target) => openFollowupEdit(target),
       onAskCancel: (target) => {
         dropAutoOpen()
         setCancelConfirmId(target.id)
@@ -7309,6 +7697,18 @@ function createClientPlugin(require) {
             locale,
             onClose: closeFollowupDialog,
             onCreated: handleFollowupCreated,
+          })
+          : null,
+        editingFollowup !== null
+          ? h(FollowupDialog, {
+            key: 'followup-edit-' + editingFollowup.id,
+            t,
+            zone,
+            locale,
+            editRow: editingFollowup,
+            onClose: closeFollowupEdit,
+            onUpdated: handleFollowupUpdated,
+            onEditConflict: handleFollowupEditConflict,
           })
           : null,
         confirmClear
@@ -8094,7 +8494,7 @@ function createClientPlugin(require) {
   function FollowupCard(props) {
     const {
       t, row, busy, confirming, canNavigate,
-      onOpenSource, onAskCancel, onKeepWaiting, onCancel, onRetry, onReview, onDismiss, onOpenSession,
+      onOpenSource, onEdit, onAskCancel, onKeepWaiting, onCancel, onRetry, onReview, onDismiss, onOpenSession,
     } = props
     const view = followupView(row)
     const statusText = followupStatusText(t, row)
@@ -8168,6 +8568,13 @@ function createClientPlugin(require) {
           }, t('followups.cancelFollowup'))))
       } else {
         actionNodes.push(h('button', {
+          key: 'edit',
+          type: 'button',
+          className: 'dsm-fu-action',
+          disabled: busy,
+          onClick: () => onEdit(row),
+        }, t('followups.edit')))
+        actionNodes.push(h('button', {
           key: 'cancel',
           type: 'button',
           className: 'dsm-fu-action',
@@ -8225,7 +8632,8 @@ function createClientPlugin(require) {
    * saves; retries of an unchanged draft reuse the same UUID.
    */
   function FollowupDialog(props) {
-    const { t, zone, locale, onClose, onCreated } = props
+    const { t, zone, locale, onClose, onCreated, editRow, onUpdated, onEditConflict } = props
+    const editMode = editRow !== null && editRow !== undefined && typeof editRow.id === 'string'
     const titleId = useId()
     const pickerId = useId()
     const optionBaseId = useId()
@@ -8251,7 +8659,22 @@ function createClientPlugin(require) {
     const draftIdRef = useRef(null)
     const selectedIdRef = useRef(null)
     const initialCandidateRef = useRef(undefined)
-    if (initialCandidateRef.current === undefined) {
+    const editSourceRef = useRef(null)
+    if (editMode && editSourceRef.current === null) {
+      const sourceId = typeof editRow.sourceSessionId === 'string' ? editRow.sourceSessionId : ''
+      editSourceRef.current = {
+        id: sourceId,
+        title: typeof editRow.sourceTitle === 'string' ? editRow.sourceTitle : '',
+        shortId: typeof editRow.sourceShortId === 'string' && editRow.sourceShortId.length > 0
+          ? editRow.sourceShortId
+          : sourceId.slice(0, 8),
+        workspaceId: typeof editRow.sourceWorkspaceId === 'string' ? editRow.sourceWorkspaceId : undefined,
+        workspaceTitle: typeof editRow.sourceWorkspaceTitle === 'string' ? editRow.sourceWorkspaceTitle : undefined,
+        updatedAt: editRow.createdAt,
+        blank: false,
+      }
+    }
+    if (!editMode && initialCandidateRef.current === undefined) {
       let byId = null
       try {
         byId = services.sessions?.list?.getSnapshot?.()?.byId ?? null
@@ -8260,7 +8683,7 @@ function createClientPlugin(require) {
       }
       initialCandidateRef.current = pickPreselectedSession(byId)
     }
-    const initialCandidate = initialCandidateRef.current
+    const initialCandidate = editMode ? null : initialCandidateRef.current
 
     const listSeqRef = useRef(0)
     const listAbortRef = useRef(null)
@@ -8273,10 +8696,10 @@ function createClientPlugin(require) {
     const wantMessageFocusRef = useRef(false)
     const returnFocusToChangeRef = useRef(false)
 
-    const [initializing, setInitializing] = useState(initialCandidate !== null)
-    const [selected, setSelected] = useState(null)
+    const [initializing, setInitializing] = useState(editMode ? false : initialCandidate !== null)
+    const [selected, setSelected] = useState(() => (editMode ? editSourceRef.current : null))
     const [selectedTiming, setSelectedTiming] = useState('unknown')
-    const [pickerOpen, setPickerOpen] = useState(initialCandidate === null)
+    const [pickerOpen, setPickerOpen] = useState(editMode ? false : initialCandidate === null)
     const [pickerMode, setPickerMode] = useState('latest')
     const [filterQuery, setFilterQuery] = useState('')
     const [activeIndex, setActiveIndex] = useState(0)
@@ -8291,11 +8714,14 @@ function createClientPlugin(require) {
       now: Date.now(),
       totalEligible: 0,
     })
-    const [destOverride, setDestOverride] = useState(null)
-    const [text, setText] = useState('')
+    const [destOverride, setDestOverride] = useState(() => (editMode ? editRow.targetWorkspaceId ?? null : null))
+    const [text, setText] = useState(() => (editMode && typeof editRow.text === 'string' ? editRow.text : ''))
     const [images, setImages] = useState([])
     const [files, setFiles] = useState([])
     const [uploads, setUploads] = useState([])
+    const [removedAttachmentIds, setRemovedAttachmentIds] = useState([])
+    const [baselineVersion, setBaselineVersion] = useState(() => (editMode ? editRow.updatedAt : null))
+    const [editConflict, setEditConflict] = useState(false)
     const [imageLimitHit, setImageLimitHit] = useState(false)
     const [dropping, setDropping] = useState(false)
     const [submitting, setSubmitting] = useState(false)
@@ -8303,7 +8729,9 @@ function createClientPlugin(require) {
     const [confirmDiscard, setConfirmDiscard] = useState(false)
 
     selectedIdRef.current = selected !== null && typeof selected.id === 'string' ? selected.id : null
-    dirtyRef.current = text.length > 0 || images.length > 0 || files.length > 0 || uploads.length > 0
+    dirtyRef.current = editMode
+      ? followupEditDirty(editRow, { text, targetWorkspaceId: destOverride, images, files, uploads, removedAttachmentIds })
+      : text.length > 0 || images.length > 0 || files.length > 0 || uploads.length > 0
 
     const invalidateDraftId = () => {
       draftIdRef.current = null
@@ -8716,7 +9144,11 @@ function createClientPlugin(require) {
     const acceptFiles = async (fileList) => {
       const list = [...(fileList ?? [])]
       const maxImages = Number.isFinite(core.MAX_IMAGES) ? core.MAX_IMAGES : 10
-      let count = images.length
+      const existingImageCount = editMode
+        ? (Array.isArray(editRow.images) ? editRow.images : [])
+          .filter(ref => ref !== null && ref !== undefined && !removedAttachmentIds.includes(ref.attachmentId)).length
+        : 0
+      let count = images.length + existingImageCount
       let hitLimit = false
       for (const file of list) {
         if (file === null || file === undefined) continue
@@ -8767,6 +9199,12 @@ function createClientPlugin(require) {
       setFailure(null)
     }
 
+    const removeExistingAttachment = (attachmentId) => {
+      if (typeof attachmentId !== 'string' || attachmentId.length === 0) return
+      setRemovedAttachmentIds(current => (current.includes(attachmentId) ? current : [...current, attachmentId]))
+      setFailure(null)
+    }
+
     const removeUpload = (localId) => {
       cancelledUploadsRef.current.add(localId)
       setUploads(current => current.filter(item => item.localId !== localId))
@@ -8779,24 +9217,85 @@ function createClientPlugin(require) {
       if (item?.file !== undefined && item?.file !== null) startUpload(item.file)
     }
 
-    const submitState = followupSubmitState({
-      initializing,
-      pickerOpen,
-      selected,
-      workspaces: sourceData.workspaces,
-      destOverride,
-      text,
-      images,
-      files,
-      uploads,
-    })
-    const destWorkspace = submitState.destWorkspaceId === null
+    const submitState = editMode
       ? null
-      : findWorkspaceById(sourceData.workspaces, submitState.destWorkspaceId)
-    const canSubmit = submitState.canSubmit && submitting !== true
+      : followupSubmitState({
+        initializing,
+        pickerOpen,
+        selected,
+        workspaces: sourceData.workspaces,
+        destOverride,
+        text,
+        images,
+        files,
+        uploads,
+      })
+    const editState = editMode
+      ? followupEditState({
+        row: editRow,
+        version: baselineVersion,
+        targetWorkspaceId: destOverride,
+        text,
+        images,
+        files,
+        uploads,
+        removedAttachmentIds,
+        workspaces: sourceData.workspaces,
+        workspacesLoading: sourceData.loading && sourceData.workspaces.length === 0,
+        busy: submitting,
+      })
+      : null
+    const destWorkspace = editMode
+      ? editState.destWorkspace
+      : (submitState.destWorkspaceId === null
+        ? null
+        : findWorkspaceById(sourceData.workspaces, submitState.destWorkspaceId))
+    const canSubmit = editMode
+      ? editState.canSubmit && submitting !== true
+      : submitState.canSubmit && submitting !== true
+    const sourceProblem = editMode ? null : submitState.sourceProblem
+    const destProblem = editMode ? editState.destProblem : submitState.destProblem
+    const uploadProblem = editMode ? editState.uploadProblem : submitState.uploadProblem
+    const contentProblem = editMode ? editState.contentProblem : submitState.contentProblem
+    const selectedDestId = editMode ? editState.destWorkspaceId : submitState.destWorkspaceId
 
     const submit = () => {
       if (submittingRef.current) return
+      if (editMode) {
+        if (editState === null || !editState.canSubmit || editState.payload === null) return
+        submittingRef.current = true
+        setSubmitting(true)
+        setFailure(null)
+        setEditConflict(false)
+        postJson(API + '/followups/update', editState.payload).then((value) => {
+          if (!aliveRef.current) return
+          submittingRef.current = false
+          setSubmitting(false)
+          if (typeof onUpdated === 'function') onUpdated(value?.followup)
+        }, (error) => {
+          if (!aliveRef.current) return
+          submittingRef.current = false
+          setSubmitting(false)
+          const current = error?.current
+          if (error?.code === 'conflict' && current !== null && current !== undefined && typeof current === 'object') {
+            if (typeof onEditConflict === 'function') onEditConflict(current)
+            if (current.status === 'waiting' && typeof current.updatedAt === 'string' && current.updatedAt.length > 0) {
+              setBaselineVersion(current.updatedAt)
+              setEditConflict(true)
+            }
+            return
+          }
+          if (error?.code === 'not-waiting') {
+            if (typeof onEditConflict === 'function') onEditConflict(current ?? null)
+            return
+          }
+          if (error?.code === 'unknown-file' || error?.code === 'unknown-receipt') {
+            setFiles(current => current.map(file => ({ ...file, expired: true })))
+          }
+          setFailure(error)
+        })
+        return
+      }
       if (!submitState.canSubmit || selected === null || typeof selected.id !== 'string') return
       const targetWorkspaceId = submitState.destWorkspaceId
       if (typeof targetWorkspaceId !== 'string' || targetWorkspaceId.length === 0) return
@@ -9174,6 +9673,18 @@ function createClientPlugin(require) {
     }
 
     const renderSourceArea = () => {
+      if (editMode) {
+        const wsInfo = workspaceInfoForRow(selected, sourceData.workspaces)
+        const workspaceLine = wsInfo.title.length > 0 ? wsInfo.title : t('followups.ungrouped')
+        return h('div', { className: 'dsm-fu-sourcecard' },
+          h('div', { className: 'dsm-fu-sourcecard-main' },
+            h('div', { className: 'dsm-fu-source-title' }, sourceTitleOf(t, selected)),
+            h('div', { className: 'dsm-fu-source-ws' },
+              h('span', null, workspaceLine),
+              wsInfo.path.length > 0 && wsInfo.path !== wsInfo.title
+                ? h('span', { className: 'dsm-fu-source-path', title: wsInfo.path }, ' · ' + wsInfo.path)
+                : null)))
+      }
       if (initializing) {
         return h('div', { className: 'dsm-fu-sourcecard dsm-fu-sourcecard-loading', role: 'status' },
           h('span', { className: 'dsm-spinner dsm-spinner-dark', 'aria-hidden': 'true' }),
@@ -9214,6 +9725,39 @@ function createClientPlugin(require) {
     }
 
     const chips = []
+    if (editMode) {
+      const existingImages = Array.isArray(editRow.images) ? editRow.images : []
+      for (const ref of existingImages) {
+        if (ref === null || ref === undefined || typeof ref.attachmentId !== 'string') continue
+        if (removedAttachmentIds.includes(ref.attachmentId)) continue
+        chips.push(h(AttachmentChip, {
+          key: 'existing-image-' + ref.attachmentId,
+          t,
+          name: typeof ref.name === 'string' && ref.name.length > 0
+            ? ref.name
+            : t('attachments.image', { count: 1 }),
+          bytes: ref.bytes,
+          image: true,
+          src: followupThumbUrl(editRow.id, ref.attachmentId),
+          onRemove: () => removeExistingAttachment(ref.attachmentId),
+        }))
+      }
+      const existingFiles = Array.isArray(editRow.files) ? editRow.files : []
+      for (const ref of existingFiles) {
+        if (ref === null || ref === undefined || typeof ref.attachmentId !== 'string') continue
+        if (removedAttachmentIds.includes(ref.attachmentId)) continue
+        chips.push(h(AttachmentChip, {
+          key: 'existing-file-' + ref.attachmentId,
+          t,
+          name: typeof ref.name === 'string' && ref.name.length > 0
+            ? ref.name
+            : t('attachments.file', { count: 1 }),
+          bytes: ref.bytes,
+          image: false,
+          onRemove: () => removeExistingAttachment(ref.attachmentId),
+        }))
+      }
+    }
     for (const image of images) {
       chips.push(h(AttachmentChip, {
         key: 'image-' + image.localId,
@@ -9249,7 +9793,7 @@ function createClientPlugin(require) {
     const destPath = destWorkspace === null
       ? ''
       : (typeof destWorkspace.path === 'string' ? destWorkspace.path.trim() : '')
-    const timingLine = selected === null ? null : t(timingHintKey(selectedTiming))
+    const timingLine = editMode || selected === null ? null : t(timingHintKey(selectedTiming))
 
     return ReactDOM.createPortal(
       h('div', {
@@ -9297,7 +9841,7 @@ function createClientPlugin(require) {
           },
         },
           h('header', { className: 'dsm-dialog-head' },
-            h('h2', { id: titleId, className: 'dsm-dialog-title' }, t('followups.dialogTitle')),
+            h('h2', { id: titleId, className: 'dsm-dialog-title' }, t(editMode ? 'followups.editTitle' : 'followups.dialogTitle')),
             h('button', {
               type: 'button',
               className: 'dsm-icon-btn',
@@ -9311,8 +9855,11 @@ function createClientPlugin(require) {
               h('div', { className: 'dsm-fu-labelrow' },
                 h('span', { className: 'dsm-label' }, t('followups.sourceLabel'))),
               renderSourceArea(),
-              submitState.sourceProblem !== null && !initializing
-                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.sourceProblem))
+              editMode
+                ? h('p', { className: 'dsm-fu-hint' }, t('followups.editSourceFixed'))
+                : null,
+              sourceProblem !== null && !initializing
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(sourceProblem))
                 : null),
             h('div', { className: 'dsm-fu-field' },
               h('div', { className: 'dsm-fu-labelrow' },
@@ -9365,11 +9912,11 @@ function createClientPlugin(require) {
               imageLimitHit
                 ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t('editor.imageLimit'))
                 : null,
-              submitState.uploadProblem !== null
-                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.uploadProblem))
+              uploadProblem !== null
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(uploadProblem))
                 : null,
-              submitState.contentProblem !== null
-                ? h('p', { className: 'dsm-fu-hint' }, t(submitState.contentProblem))
+              contentProblem !== null
+                ? h('p', { className: 'dsm-fu-hint' }, t(contentProblem))
                 : null,
               h('p', { className: 'dsm-fu-hint' }, t('followups.historyNotCopied'))),
             h('div', { className: 'dsm-fu-field' },
@@ -9377,7 +9924,7 @@ function createClientPlugin(require) {
               h('select', {
                 id: destSelectId,
                 className: 'dsm-input dsm-select dsm-fu-select',
-                value: submitState.destWorkspaceId ?? '',
+                value: selectedDestId ?? '',
                 disabled: submitting,
                 onChange: (event) => {
                   const value = event.target.value
@@ -9394,8 +9941,8 @@ function createClientPlugin(require) {
               destPath.length > 0
                 ? h('p', { className: 'dsm-fu-dest-path', title: destPath }, destPath)
                 : null,
-              submitState.destProblem !== null
-                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.destProblem))
+              destProblem !== null
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(destProblem))
                 : null),
             timingLine === null
               ? null
@@ -9403,6 +9950,9 @@ function createClientPlugin(require) {
             failure !== null
               ? h('p', { className: 'dsm-error dsm-fu-error', role: 'alert' }, followupErrorText(t, failure))
               : null),
+            editConflict
+              ? h('p', { className: 'dsm-conflict dsm-fu-error', role: 'alert' }, t('followups.editConflict'))
+              : null,
           h('footer', { className: 'dsm-fu-foot' },
             h('button', {
               type: 'button',
@@ -9418,12 +9968,14 @@ function createClientPlugin(require) {
               onClick: submit,
             },
               submitting ? h('span', { className: 'dsm-spinner', 'aria-hidden': 'true' }) : null,
-              submitting ? t('followups.queuing') : t('followups.submit'))),
+              submitting
+                ? t(editMode ? 'followups.savingChanges' : 'followups.queuing')
+                : t(editMode ? 'followups.saveChanges' : 'followups.submit'))),
           confirmDiscard
             ? h(ConfirmDialog, {
               t,
               title: t('followups.discardTitle'),
-              body: t('followups.discardBody'),
+              body: t(editMode ? 'followups.editDiscardBody' : 'followups.discardBody'),
               confirmLabel: t('followups.discardYes'),
               cancelLabel: t('followups.discardNo'),
               busy: false,
@@ -10132,6 +10684,7 @@ function createClientPlugin(require) {
       followupListUrl,
       followupSourcesUrl,
       followupActionUrl,
+      followupThumbUrl,
       followupErrors: FOLLOWUP_ERROR_KEYS,
       followupFailures: FOLLOWUP_FAILURE_KEYS,
       followupTiming: FOLLOWUP_TIMING_KEYS,
@@ -10173,6 +10726,9 @@ function createClientPlugin(require) {
       filterFollowupsByScope,
       followupSubmitState,
       followupCreatePayload,
+      followupEditPayload,
+      followupEditState,
+      followupEditDirty,
       mintDraftId,
       pickPreselectedSession,
       autoOpenDecision,

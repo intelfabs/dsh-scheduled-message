@@ -870,7 +870,7 @@ timed-message domain. The source-verified Host facts that constrain it are in
 
 - `lib/followup-host.js` is Host-only and dependency-free. `index.js` builds it inside the existing
   storage/controller/connection/attachments/fileUploads/timer scope, passes the pure core namespace,
-  the follow-up domain spec, body reader and staged-upload resolver, registers six routes and starts
+  the follow-up domain spec, body reader and staged-upload resolver, registers eight routes and starts
   the observer. Its `dispose()` removes listeners, cancels timers, aborts observations/deliveries
   and closes its domain; the timed `Scheduler` is untouched.
 - Domain `dsh_scheduled_message_followups`, version 1, table `followups`, is separate from the
@@ -879,16 +879,19 @@ timed-message domain. The source-verified Host facts that constrain it are in
   error). `MAX_PENDING = 100` applies only to `waiting` + `firing`. Only `started` and `cancelled`
   are clearable or pruned after seven days; failed stays until resolved or dismissed.
 - Routes under `/api/dsh-scheduled-message`: `GET /followups/sources` (optional exact `?sessionId=`),
-  `POST /followups/create`, `GET /followups/list` (same `scope=all|workspace&workspaceId=` as the
-  timed list, filtered by destination workspace), and `POST /followups/cancel`, `/retry`, `/dismiss`
-  with `{id, updatedAt}`. Guarded conflicts include the actual fresh `error.current` row.
+  `POST /followups/create`, `POST /followups/update`, `GET /followups/list` (same
+  `scope=all|workspace&workspaceId=` as the timed list, filtered by destination workspace),
+  `GET /followups/thumb?id=&attachmentId=`, and `POST /followups/cancel`, `/retry`, `/dismiss`
+  with `{id, updatedAt}`. Guarded conflicts include the actual fresh `error.current` row
+  (`/followups/update` answers guard refusals with HTTP 409 and a missing row with 404; other
+  follow-up routes keep their HTTP-200 envelopes).
   `POST /clear-history` keeps its old request/response exactly; `includeFollowups=true` explicitly
   opts into removing settled follow-ups in the same scope and returns `followupsRemoved` plus
   `followupsFailed` on partial failure.
-- Shared pure helpers in `lib/core.js` cover create validation, canonical SHA-256 submission digest,
-  strict record parse/mint, guarded transitions, source eligibility/title/search/short-ID rules,
-  history/clearable/prune predicates and attachment summaries. The browser bundle inlines the same
-  core namespace.
+- Shared pure helpers in `lib/core.js` cover create/edit validation, canonical SHA-256 submission
+  digest, strict record parse/mint, guarded transitions, source eligibility/title/search/short-ID
+  rules, history/clearable/prune predicates and attachment summaries. The browser bundle inlines
+  the same core namespace.
 
 ### 11.2 Create and attachment flow
 
@@ -901,6 +904,22 @@ an existing row with the same digest is returned unchanged and conflicting reuse
 are saved through `attachments.saveImages`. Only durable refs are stored. At delivery, text is
 included if nonempty, images are re-read, and files are re-staged with `uploadStream` using the
 **actual** destination session ID.
+
+While a follow-up is `waiting`, `POST /followups/update` edits it in place: text, destination
+workspace, newly added images/staged files and removals of existing refs (`removeAttachmentIds`
+drops only refs; stored bytes remain). `validateFollowupEdit` normalizes the request and
+`mergeFollowupEdit` validates the whole merged record, including the nonempty text-or-attachment
+rule and image limits. The Host runs the edit in the same `serialize()` chain as claims, checks the
+loaded `updatedAt` and `waiting` status, and commits with `guardedUpdate`; identity fields,
+`submissionDigest`, timers, roots, waiting reasons, attempts and auto-open state are untouched.
+Stale/non-waiting edits return the current row with 409 (`conflict` / `not-waiting`), and the
+window after a claim conflict still reschedules the dirty root. The original create replay still
+finds the record by its unchanged submission digest and returns that current edited record.
+`GET /followups/thumb` serves stored image bytes only when the attachment id is in that
+follow-up's `images`, with the same `private, max-age=3600` caching as the timed `/thumb`.
+The client sends only changed fields and only new images as base64; waiting conflicts keep the
+draft, adopt the returned version and need a deliberate second Save, while non-waiting conflicts
+close and report that the row already changed.
 
 ### 11.3 Trigger: C1-C3 and the quiet window
 

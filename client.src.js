@@ -95,7 +95,10 @@ export function createClientPlugin(require) {
     'unknown-receipt': 'followups.error.unknownFile',
     'too-many-images': 'followups.error.tooManyImages',
     'invalid-images': 'followups.error.invalidImages',
+    'invalid-files': 'followups.error.invalidFiles',
+    'invalid-attachment-ids': 'followups.error.invalidAttachmentIds',
     'text-too-long': 'followups.error.textTooLong',
+    'nothing-to-update': 'followups.error.nothingToUpdate',
     'too-many-pending': 'followups.error.tooManyPending',
     conflict: 'followups.error.conflict',
     'not-waiting': 'followups.error.notWaiting',
@@ -1445,6 +1448,10 @@ export function createClientPlugin(require) {
     return API + '/thumb?id=' + encodeURIComponent(recordId) + '&attachmentId=' + encodeURIComponent(attachmentId)
   }
 
+  function followupThumbUrl(recordId, attachmentId) {
+    return API + '/followups/thumb?id=' + encodeURIComponent(recordId) + '&attachmentId=' + encodeURIComponent(attachmentId)
+  }
+
   /** Read one pasted or dropped image as a data URL, for \`addImages\`. */
   function readAsDataUrl(file) {
     return new Promise((resolve, reject) => {
@@ -1774,6 +1781,7 @@ export function createClientPlugin(require) {
     const actions = {
       openSource: typeof row?.sourceSessionId === 'string' && row.sourceSessionId.length > 0,
       cancel: status === 'waiting',
+      edit: status === 'waiting',
       retry: status === 'failed' && recovery === 'retry',
       review: status === 'failed' && recovery === 'review',
       dismiss: status === 'failed',
@@ -1815,7 +1823,7 @@ export function createClientPlugin(require) {
       return { status, kind: 'recent', key: 'followups.status.started', params: {}, detail: null, tone: 'done', actions }
     }
     if (status === 'cancelled') {
-      return { status, kind: 'recent', key: 'followups.status.cancelled', params: {}, detail: null, tone: 'muted', actions: { ...actions, openSource: false, cancel: false, retry: false, review: false, dismiss: false, open: false } }
+      return { status, kind: 'recent', key: 'followups.status.cancelled', params: {}, detail: null, tone: 'muted', actions: { ...actions, openSource: false, cancel: false, edit: false, retry: false, review: false, dismiss: false, open: false } }
     }
     return { status, kind: 'active', key: 'followups.status.unknown', params: {}, detail: null, tone: 'muted', actions }
   }
@@ -1941,6 +1949,153 @@ export function createClientPlugin(require) {
         .map(file => file.fileId),
       timeZone: typeof input?.timeZone === 'string' && input.timeZone.length > 0 ? input.timeZone : 'UTC',
     }
+  }
+
+  /**
+   * Build the minimal edit payload for one waiting follow-up.
+   *
+   * Existing images and files stay durable refs and are never resent as base64.
+   * New images/files are sent as additions; removed ids name only existing refs
+   * from the loaded row. Returns null when no field would change, so a Save
+   * with nothing to do can be disabled and the Host never gets a no-op edit.
+   */
+  function followupEditPayload(row, input) {
+    if (row === null || row === undefined || typeof row.id !== 'string' || row.id.length === 0) return null
+    if (typeof row.updatedAt !== 'string' || row.updatedAt.length === 0) return null
+    const version = typeof input?.version === 'string' && input.version.length > 0 ? input.version : row.updatedAt
+    const payload = { id: row.id, updatedAt: version }
+    let changes = 0
+
+    const baseText = typeof row.text === 'string' ? row.text : ''
+    const nextText = typeof input?.text === 'string' ? input.text.trim() : baseText
+    if (nextText !== baseText) {
+      payload.text = nextText
+      changes += 1
+    }
+
+    const nextTarget = typeof input?.targetWorkspaceId === 'string' ? input.targetWorkspaceId.trim() : ''
+    if (nextTarget.length > 0 && nextTarget !== row.targetWorkspaceId) {
+      payload.targetWorkspaceId = nextTarget
+      changes += 1
+    }
+
+    const images = Array.isArray(input?.images) ? input.images : []
+    if (images.length > 0) {
+      payload.addImages = images.map(image => ({
+        data: image.data,
+        mediaType: image.mediaType,
+        ...(typeof image.name === 'string' && image.name.length > 0 ? { name: image.name } : {}),
+      }))
+      changes += 1
+    }
+
+    const files = Array.isArray(input?.files) ? input.files : []
+    const fileIds = []
+    for (const file of files) {
+      if (file === null || file === undefined || typeof file.fileId !== 'string' || file.fileId.length === 0) continue
+      if (file.expired === true || fileIds.includes(file.fileId)) continue
+      fileIds.push(file.fileId)
+    }
+    if (fileIds.length > 0) {
+      payload.addFileIds = fileIds
+      changes += 1
+    }
+
+    const existingIds = new Set()
+    for (const ref of [
+      ...(Array.isArray(row.images) ? row.images : []),
+      ...(Array.isArray(row.files) ? row.files : []),
+    ]) {
+      if (ref !== null && ref !== undefined && typeof ref.attachmentId === 'string' && ref.attachmentId.length > 0) {
+        existingIds.add(ref.attachmentId)
+      }
+    }
+    const removed = []
+    for (const attachmentId of Array.isArray(input?.removedAttachmentIds) ? input.removedAttachmentIds : []) {
+      if (existingIds.has(attachmentId) && !removed.includes(attachmentId)) removed.push(attachmentId)
+    }
+    if (removed.length > 0) {
+      payload.removeAttachmentIds = removed
+      changes += 1
+    }
+
+    return changes > 0 ? payload : null
+  }
+
+  /** Pure save readiness for the edit dialog's current draft. */
+  function followupEditState(input) {
+    const row = input?.row
+    if (row === null || row === undefined || typeof row.id !== 'string' || row.status !== 'waiting') {
+      return {
+        canSubmit: false,
+        payload: null,
+        destWorkspaceId: null,
+        destWorkspace: null,
+        destProblem: 'followups.destMissing',
+        uploadProblem: null,
+        contentProblem: null,
+      }
+    }
+    const workspaces = Array.isArray(input?.workspaces) ? input.workspaces : []
+    const targetId = typeof input?.targetWorkspaceId === 'string' && input.targetWorkspaceId.length > 0
+      ? input.targetWorkspaceId
+      : null
+    const destWorkspace = targetId === null ? null : findWorkspaceById(workspaces, targetId)
+    let destProblem = null
+    if (targetId === null) destProblem = 'followups.destChoose'
+    else if (destWorkspace === null && input?.workspacesLoading !== true) destProblem = 'followups.destMissing'
+
+    const removed = Array.isArray(input?.removedAttachmentIds) ? input.removedAttachmentIds : []
+    const existingImages = (Array.isArray(row.images) ? row.images : [])
+      .filter(ref => ref !== null && ref !== undefined && !removed.includes(ref.attachmentId))
+    const existingFiles = (Array.isArray(row.files) ? row.files : [])
+      .filter(ref => ref !== null && ref !== undefined && !removed.includes(ref.attachmentId))
+    const images = Array.isArray(input?.images) ? input.images : []
+    const files = Array.isArray(input?.files) ? input.files : []
+    const uploads = Array.isArray(input?.uploads) ? input.uploads : []
+    const validFiles = files.filter(file => file !== null && file !== undefined
+      && typeof file.fileId === 'string' && file.fileId.length > 0 && file.expired !== true)
+    const expired = files.some(file => file !== null && file !== undefined && file.expired === true)
+    const uploadProblem = expired
+      ? 'followups.attachmentsExpired'
+      : (uploads.length > 0 ? 'followups.editUploadsPending' : null)
+    const hasText = typeof input?.text === 'string' && input.text.trim().length > 0
+    const hasAttachment = existingImages.length + existingFiles.length + images.length + validFiles.length > 0
+    const contentProblem = hasText || hasAttachment ? null : 'followups.contentEmpty'
+    const payload = followupEditPayload(row, {
+      version: input?.version,
+      text: input?.text,
+      targetWorkspaceId: targetId ?? '',
+      images,
+      files,
+      removedAttachmentIds: removed,
+    })
+    const canSubmit = input?.busy !== true && destWorkspace !== null
+      && destProblem === null && uploadProblem === null && contentProblem === null
+      && payload !== null
+    return {
+      canSubmit,
+      payload,
+      destWorkspaceId: destWorkspace === null ? null : destWorkspace.id,
+      destWorkspace,
+      destProblem,
+      uploadProblem,
+      contentProblem,
+    }
+  }
+
+  /** Whether closing the edit dialog would throw away an unsaved local change. */
+  function followupEditDirty(row, input) {
+    if (row === null || row === undefined) return false
+    if ((typeof input?.text === 'string' ? input.text : '') !== (typeof row.text === 'string' ? row.text : '')) return true
+    const target = typeof input?.targetWorkspaceId === 'string' ? input.targetWorkspaceId : null
+    if (target !== row.targetWorkspaceId) return true
+    if ((Array.isArray(input?.images) ? input.images.length : 0) > 0) return true
+    if ((Array.isArray(input?.files) ? input.files.length : 0) > 0) return true
+    if ((Array.isArray(input?.uploads) ? input.uploads.length : 0) > 0) return true
+    const removed = Array.isArray(input?.removedAttachmentIds) ? input.removedAttachmentIds : []
+    if (removed.some(id => [...(row.images ?? []), ...(row.files ?? [])].some(ref => ref?.attachmentId === id))) return true
+    return false
   }
 
   /** Client UUID for one unchanged draft; reused across retries of that draft. */
@@ -3432,6 +3587,7 @@ export function createClientPlugin(require) {
     // Follow-up UI state. Dialog drafts live inside FollowupDialog; the page
     // keeps only row actions, notices and the in-memory auto-open intent.
     const [dialogOpen, setDialogOpen] = useState(false)
+    const [editingFollowup, setEditingFollowup] = useState(null)
     const [followupBusyId, setFollowupBusyId] = useState(null)
     const [cancelConfirmId, setCancelConfirmId] = useState(null)
     const [recentOpen, setRecentOpen] = useState(false)
@@ -3453,7 +3609,7 @@ export function createClientPlugin(require) {
       ? { kind: 'workspace', workspaceId: workspaceFilter.workspaceId }
       : { kind: 'all' }
     const scopeKey = effectiveScope.kind === 'workspace' ? 'workspace:' + effectiveScope.workspaceId : 'all'
-    dialogOpenRef.current = dialogOpen
+    dialogOpenRef.current = dialogOpen || editingFollowup !== null
     editingRef.current = editing
     confirmClearRef.current = confirmClear
     scopeRef.current = scopeKey
@@ -3789,11 +3945,40 @@ export function createClientPlugin(require) {
     const openFollowupDialog = () => {
       dropAutoOpen()
       setCancelConfirmId(null)
+      setEditingFollowup(null)
       setDialogOpenTracked(true)
     }
 
     const closeFollowupDialog = () => {
       setDialogOpenTracked(false)
+    }
+
+    const openFollowupEdit = (row) => {
+      if (row === null || row === undefined || typeof row.id !== 'string' || row.status !== 'waiting') return
+      dropAutoOpen()
+      setCancelConfirmId(null)
+      setFollowupNotice(null)
+      setDialogOpenTracked(false)
+      setEditingFollowup(row)
+    }
+
+    const closeFollowupEdit = () => {
+      setEditingFollowup(null)
+    }
+
+    const handleFollowupUpdated = (row) => {
+      setEditingFollowup(null)
+      if (row !== null && row !== undefined && typeof row.id === 'string') upsertFollowup(row)
+      setFollowupNotice({ type: 'text', text: t('followups.noticeUpdated') })
+      refreshFollowupsNow()
+    }
+
+    const handleFollowupEditConflict = (current) => {
+      if (current !== null && current !== undefined && typeof current.id === 'string') upsertFollowup(current)
+      if (current !== null && current !== undefined && current.status === 'waiting') return
+      setEditingFollowup(null)
+      setFollowupNotice({ type: 'text', text: t('followups.noticeEditEnded') })
+      refreshFollowupsNow()
     }
 
     const handleFollowupCreated = (row, info) => {
@@ -3890,6 +4075,7 @@ export function createClientPlugin(require) {
         dropAutoOpen()
         openKnownSession(target?.sourceSessionId)
       },
+      onEdit: (target) => openFollowupEdit(target),
       onAskCancel: (target) => {
         dropAutoOpen()
         setCancelConfirmId(target.id)
@@ -4196,6 +4382,18 @@ export function createClientPlugin(require) {
             locale,
             onClose: closeFollowupDialog,
             onCreated: handleFollowupCreated,
+          })
+          : null,
+        editingFollowup !== null
+          ? h(FollowupDialog, {
+            key: 'followup-edit-' + editingFollowup.id,
+            t,
+            zone,
+            locale,
+            editRow: editingFollowup,
+            onClose: closeFollowupEdit,
+            onUpdated: handleFollowupUpdated,
+            onEditConflict: handleFollowupEditConflict,
           })
           : null,
         confirmClear
@@ -4981,7 +5179,7 @@ export function createClientPlugin(require) {
   function FollowupCard(props) {
     const {
       t, row, busy, confirming, canNavigate,
-      onOpenSource, onAskCancel, onKeepWaiting, onCancel, onRetry, onReview, onDismiss, onOpenSession,
+      onOpenSource, onEdit, onAskCancel, onKeepWaiting, onCancel, onRetry, onReview, onDismiss, onOpenSession,
     } = props
     const view = followupView(row)
     const statusText = followupStatusText(t, row)
@@ -5055,6 +5253,13 @@ export function createClientPlugin(require) {
           }, t('followups.cancelFollowup'))))
       } else {
         actionNodes.push(h('button', {
+          key: 'edit',
+          type: 'button',
+          className: 'dsm-fu-action',
+          disabled: busy,
+          onClick: () => onEdit(row),
+        }, t('followups.edit')))
+        actionNodes.push(h('button', {
           key: 'cancel',
           type: 'button',
           className: 'dsm-fu-action',
@@ -5112,7 +5317,8 @@ export function createClientPlugin(require) {
    * saves; retries of an unchanged draft reuse the same UUID.
    */
   function FollowupDialog(props) {
-    const { t, zone, locale, onClose, onCreated } = props
+    const { t, zone, locale, onClose, onCreated, editRow, onUpdated, onEditConflict } = props
+    const editMode = editRow !== null && editRow !== undefined && typeof editRow.id === 'string'
     const titleId = useId()
     const pickerId = useId()
     const optionBaseId = useId()
@@ -5138,7 +5344,22 @@ export function createClientPlugin(require) {
     const draftIdRef = useRef(null)
     const selectedIdRef = useRef(null)
     const initialCandidateRef = useRef(undefined)
-    if (initialCandidateRef.current === undefined) {
+    const editSourceRef = useRef(null)
+    if (editMode && editSourceRef.current === null) {
+      const sourceId = typeof editRow.sourceSessionId === 'string' ? editRow.sourceSessionId : ''
+      editSourceRef.current = {
+        id: sourceId,
+        title: typeof editRow.sourceTitle === 'string' ? editRow.sourceTitle : '',
+        shortId: typeof editRow.sourceShortId === 'string' && editRow.sourceShortId.length > 0
+          ? editRow.sourceShortId
+          : sourceId.slice(0, 8),
+        workspaceId: typeof editRow.sourceWorkspaceId === 'string' ? editRow.sourceWorkspaceId : undefined,
+        workspaceTitle: typeof editRow.sourceWorkspaceTitle === 'string' ? editRow.sourceWorkspaceTitle : undefined,
+        updatedAt: editRow.createdAt,
+        blank: false,
+      }
+    }
+    if (!editMode && initialCandidateRef.current === undefined) {
       let byId = null
       try {
         byId = services.sessions?.list?.getSnapshot?.()?.byId ?? null
@@ -5147,7 +5368,7 @@ export function createClientPlugin(require) {
       }
       initialCandidateRef.current = pickPreselectedSession(byId)
     }
-    const initialCandidate = initialCandidateRef.current
+    const initialCandidate = editMode ? null : initialCandidateRef.current
 
     const listSeqRef = useRef(0)
     const listAbortRef = useRef(null)
@@ -5160,10 +5381,10 @@ export function createClientPlugin(require) {
     const wantMessageFocusRef = useRef(false)
     const returnFocusToChangeRef = useRef(false)
 
-    const [initializing, setInitializing] = useState(initialCandidate !== null)
-    const [selected, setSelected] = useState(null)
+    const [initializing, setInitializing] = useState(editMode ? false : initialCandidate !== null)
+    const [selected, setSelected] = useState(() => (editMode ? editSourceRef.current : null))
     const [selectedTiming, setSelectedTiming] = useState('unknown')
-    const [pickerOpen, setPickerOpen] = useState(initialCandidate === null)
+    const [pickerOpen, setPickerOpen] = useState(editMode ? false : initialCandidate === null)
     const [pickerMode, setPickerMode] = useState('latest')
     const [filterQuery, setFilterQuery] = useState('')
     const [activeIndex, setActiveIndex] = useState(0)
@@ -5178,11 +5399,14 @@ export function createClientPlugin(require) {
       now: Date.now(),
       totalEligible: 0,
     })
-    const [destOverride, setDestOverride] = useState(null)
-    const [text, setText] = useState('')
+    const [destOverride, setDestOverride] = useState(() => (editMode ? editRow.targetWorkspaceId ?? null : null))
+    const [text, setText] = useState(() => (editMode && typeof editRow.text === 'string' ? editRow.text : ''))
     const [images, setImages] = useState([])
     const [files, setFiles] = useState([])
     const [uploads, setUploads] = useState([])
+    const [removedAttachmentIds, setRemovedAttachmentIds] = useState([])
+    const [baselineVersion, setBaselineVersion] = useState(() => (editMode ? editRow.updatedAt : null))
+    const [editConflict, setEditConflict] = useState(false)
     const [imageLimitHit, setImageLimitHit] = useState(false)
     const [dropping, setDropping] = useState(false)
     const [submitting, setSubmitting] = useState(false)
@@ -5190,7 +5414,9 @@ export function createClientPlugin(require) {
     const [confirmDiscard, setConfirmDiscard] = useState(false)
 
     selectedIdRef.current = selected !== null && typeof selected.id === 'string' ? selected.id : null
-    dirtyRef.current = text.length > 0 || images.length > 0 || files.length > 0 || uploads.length > 0
+    dirtyRef.current = editMode
+      ? followupEditDirty(editRow, { text, targetWorkspaceId: destOverride, images, files, uploads, removedAttachmentIds })
+      : text.length > 0 || images.length > 0 || files.length > 0 || uploads.length > 0
 
     const invalidateDraftId = () => {
       draftIdRef.current = null
@@ -5603,7 +5829,11 @@ export function createClientPlugin(require) {
     const acceptFiles = async (fileList) => {
       const list = [...(fileList ?? [])]
       const maxImages = Number.isFinite(core.MAX_IMAGES) ? core.MAX_IMAGES : 10
-      let count = images.length
+      const existingImageCount = editMode
+        ? (Array.isArray(editRow.images) ? editRow.images : [])
+          .filter(ref => ref !== null && ref !== undefined && !removedAttachmentIds.includes(ref.attachmentId)).length
+        : 0
+      let count = images.length + existingImageCount
       let hitLimit = false
       for (const file of list) {
         if (file === null || file === undefined) continue
@@ -5654,6 +5884,12 @@ export function createClientPlugin(require) {
       setFailure(null)
     }
 
+    const removeExistingAttachment = (attachmentId) => {
+      if (typeof attachmentId !== 'string' || attachmentId.length === 0) return
+      setRemovedAttachmentIds(current => (current.includes(attachmentId) ? current : [...current, attachmentId]))
+      setFailure(null)
+    }
+
     const removeUpload = (localId) => {
       cancelledUploadsRef.current.add(localId)
       setUploads(current => current.filter(item => item.localId !== localId))
@@ -5666,24 +5902,85 @@ export function createClientPlugin(require) {
       if (item?.file !== undefined && item?.file !== null) startUpload(item.file)
     }
 
-    const submitState = followupSubmitState({
-      initializing,
-      pickerOpen,
-      selected,
-      workspaces: sourceData.workspaces,
-      destOverride,
-      text,
-      images,
-      files,
-      uploads,
-    })
-    const destWorkspace = submitState.destWorkspaceId === null
+    const submitState = editMode
       ? null
-      : findWorkspaceById(sourceData.workspaces, submitState.destWorkspaceId)
-    const canSubmit = submitState.canSubmit && submitting !== true
+      : followupSubmitState({
+        initializing,
+        pickerOpen,
+        selected,
+        workspaces: sourceData.workspaces,
+        destOverride,
+        text,
+        images,
+        files,
+        uploads,
+      })
+    const editState = editMode
+      ? followupEditState({
+        row: editRow,
+        version: baselineVersion,
+        targetWorkspaceId: destOverride,
+        text,
+        images,
+        files,
+        uploads,
+        removedAttachmentIds,
+        workspaces: sourceData.workspaces,
+        workspacesLoading: sourceData.loading && sourceData.workspaces.length === 0,
+        busy: submitting,
+      })
+      : null
+    const destWorkspace = editMode
+      ? editState.destWorkspace
+      : (submitState.destWorkspaceId === null
+        ? null
+        : findWorkspaceById(sourceData.workspaces, submitState.destWorkspaceId))
+    const canSubmit = editMode
+      ? editState.canSubmit && submitting !== true
+      : submitState.canSubmit && submitting !== true
+    const sourceProblem = editMode ? null : submitState.sourceProblem
+    const destProblem = editMode ? editState.destProblem : submitState.destProblem
+    const uploadProblem = editMode ? editState.uploadProblem : submitState.uploadProblem
+    const contentProblem = editMode ? editState.contentProblem : submitState.contentProblem
+    const selectedDestId = editMode ? editState.destWorkspaceId : submitState.destWorkspaceId
 
     const submit = () => {
       if (submittingRef.current) return
+      if (editMode) {
+        if (editState === null || !editState.canSubmit || editState.payload === null) return
+        submittingRef.current = true
+        setSubmitting(true)
+        setFailure(null)
+        setEditConflict(false)
+        postJson(API + '/followups/update', editState.payload).then((value) => {
+          if (!aliveRef.current) return
+          submittingRef.current = false
+          setSubmitting(false)
+          if (typeof onUpdated === 'function') onUpdated(value?.followup)
+        }, (error) => {
+          if (!aliveRef.current) return
+          submittingRef.current = false
+          setSubmitting(false)
+          const current = error?.current
+          if (error?.code === 'conflict' && current !== null && current !== undefined && typeof current === 'object') {
+            if (typeof onEditConflict === 'function') onEditConflict(current)
+            if (current.status === 'waiting' && typeof current.updatedAt === 'string' && current.updatedAt.length > 0) {
+              setBaselineVersion(current.updatedAt)
+              setEditConflict(true)
+            }
+            return
+          }
+          if (error?.code === 'not-waiting') {
+            if (typeof onEditConflict === 'function') onEditConflict(current ?? null)
+            return
+          }
+          if (error?.code === 'unknown-file' || error?.code === 'unknown-receipt') {
+            setFiles(current => current.map(file => ({ ...file, expired: true })))
+          }
+          setFailure(error)
+        })
+        return
+      }
       if (!submitState.canSubmit || selected === null || typeof selected.id !== 'string') return
       const targetWorkspaceId = submitState.destWorkspaceId
       if (typeof targetWorkspaceId !== 'string' || targetWorkspaceId.length === 0) return
@@ -6061,6 +6358,18 @@ export function createClientPlugin(require) {
     }
 
     const renderSourceArea = () => {
+      if (editMode) {
+        const wsInfo = workspaceInfoForRow(selected, sourceData.workspaces)
+        const workspaceLine = wsInfo.title.length > 0 ? wsInfo.title : t('followups.ungrouped')
+        return h('div', { className: 'dsm-fu-sourcecard' },
+          h('div', { className: 'dsm-fu-sourcecard-main' },
+            h('div', { className: 'dsm-fu-source-title' }, sourceTitleOf(t, selected)),
+            h('div', { className: 'dsm-fu-source-ws' },
+              h('span', null, workspaceLine),
+              wsInfo.path.length > 0 && wsInfo.path !== wsInfo.title
+                ? h('span', { className: 'dsm-fu-source-path', title: wsInfo.path }, ' · ' + wsInfo.path)
+                : null)))
+      }
       if (initializing) {
         return h('div', { className: 'dsm-fu-sourcecard dsm-fu-sourcecard-loading', role: 'status' },
           h('span', { className: 'dsm-spinner dsm-spinner-dark', 'aria-hidden': 'true' }),
@@ -6101,6 +6410,39 @@ export function createClientPlugin(require) {
     }
 
     const chips = []
+    if (editMode) {
+      const existingImages = Array.isArray(editRow.images) ? editRow.images : []
+      for (const ref of existingImages) {
+        if (ref === null || ref === undefined || typeof ref.attachmentId !== 'string') continue
+        if (removedAttachmentIds.includes(ref.attachmentId)) continue
+        chips.push(h(AttachmentChip, {
+          key: 'existing-image-' + ref.attachmentId,
+          t,
+          name: typeof ref.name === 'string' && ref.name.length > 0
+            ? ref.name
+            : t('attachments.image', { count: 1 }),
+          bytes: ref.bytes,
+          image: true,
+          src: followupThumbUrl(editRow.id, ref.attachmentId),
+          onRemove: () => removeExistingAttachment(ref.attachmentId),
+        }))
+      }
+      const existingFiles = Array.isArray(editRow.files) ? editRow.files : []
+      for (const ref of existingFiles) {
+        if (ref === null || ref === undefined || typeof ref.attachmentId !== 'string') continue
+        if (removedAttachmentIds.includes(ref.attachmentId)) continue
+        chips.push(h(AttachmentChip, {
+          key: 'existing-file-' + ref.attachmentId,
+          t,
+          name: typeof ref.name === 'string' && ref.name.length > 0
+            ? ref.name
+            : t('attachments.file', { count: 1 }),
+          bytes: ref.bytes,
+          image: false,
+          onRemove: () => removeExistingAttachment(ref.attachmentId),
+        }))
+      }
+    }
     for (const image of images) {
       chips.push(h(AttachmentChip, {
         key: 'image-' + image.localId,
@@ -6136,7 +6478,7 @@ export function createClientPlugin(require) {
     const destPath = destWorkspace === null
       ? ''
       : (typeof destWorkspace.path === 'string' ? destWorkspace.path.trim() : '')
-    const timingLine = selected === null ? null : t(timingHintKey(selectedTiming))
+    const timingLine = editMode || selected === null ? null : t(timingHintKey(selectedTiming))
 
     return ReactDOM.createPortal(
       h('div', {
@@ -6184,7 +6526,7 @@ export function createClientPlugin(require) {
           },
         },
           h('header', { className: 'dsm-dialog-head' },
-            h('h2', { id: titleId, className: 'dsm-dialog-title' }, t('followups.dialogTitle')),
+            h('h2', { id: titleId, className: 'dsm-dialog-title' }, t(editMode ? 'followups.editTitle' : 'followups.dialogTitle')),
             h('button', {
               type: 'button',
               className: 'dsm-icon-btn',
@@ -6198,8 +6540,11 @@ export function createClientPlugin(require) {
               h('div', { className: 'dsm-fu-labelrow' },
                 h('span', { className: 'dsm-label' }, t('followups.sourceLabel'))),
               renderSourceArea(),
-              submitState.sourceProblem !== null && !initializing
-                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.sourceProblem))
+              editMode
+                ? h('p', { className: 'dsm-fu-hint' }, t('followups.editSourceFixed'))
+                : null,
+              sourceProblem !== null && !initializing
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(sourceProblem))
                 : null),
             h('div', { className: 'dsm-fu-field' },
               h('div', { className: 'dsm-fu-labelrow' },
@@ -6252,11 +6597,11 @@ export function createClientPlugin(require) {
               imageLimitHit
                 ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t('editor.imageLimit'))
                 : null,
-              submitState.uploadProblem !== null
-                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.uploadProblem))
+              uploadProblem !== null
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(uploadProblem))
                 : null,
-              submitState.contentProblem !== null
-                ? h('p', { className: 'dsm-fu-hint' }, t(submitState.contentProblem))
+              contentProblem !== null
+                ? h('p', { className: 'dsm-fu-hint' }, t(contentProblem))
                 : null,
               h('p', { className: 'dsm-fu-hint' }, t('followups.historyNotCopied'))),
             h('div', { className: 'dsm-fu-field' },
@@ -6264,7 +6609,7 @@ export function createClientPlugin(require) {
               h('select', {
                 id: destSelectId,
                 className: 'dsm-input dsm-select dsm-fu-select',
-                value: submitState.destWorkspaceId ?? '',
+                value: selectedDestId ?? '',
                 disabled: submitting,
                 onChange: (event) => {
                   const value = event.target.value
@@ -6281,8 +6626,8 @@ export function createClientPlugin(require) {
               destPath.length > 0
                 ? h('p', { className: 'dsm-fu-dest-path', title: destPath }, destPath)
                 : null,
-              submitState.destProblem !== null
-                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.destProblem))
+              destProblem !== null
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(destProblem))
                 : null),
             timingLine === null
               ? null
@@ -6290,6 +6635,9 @@ export function createClientPlugin(require) {
             failure !== null
               ? h('p', { className: 'dsm-error dsm-fu-error', role: 'alert' }, followupErrorText(t, failure))
               : null),
+            editConflict
+              ? h('p', { className: 'dsm-conflict dsm-fu-error', role: 'alert' }, t('followups.editConflict'))
+              : null,
           h('footer', { className: 'dsm-fu-foot' },
             h('button', {
               type: 'button',
@@ -6305,12 +6653,14 @@ export function createClientPlugin(require) {
               onClick: submit,
             },
               submitting ? h('span', { className: 'dsm-spinner', 'aria-hidden': 'true' }) : null,
-              submitting ? t('followups.queuing') : t('followups.submit'))),
+              submitting
+                ? t(editMode ? 'followups.savingChanges' : 'followups.queuing')
+                : t(editMode ? 'followups.saveChanges' : 'followups.submit'))),
           confirmDiscard
             ? h(ConfirmDialog, {
               t,
               title: t('followups.discardTitle'),
-              body: t('followups.discardBody'),
+              body: t(editMode ? 'followups.editDiscardBody' : 'followups.discardBody'),
               confirmLabel: t('followups.discardYes'),
               cancelLabel: t('followups.discardNo'),
               busy: false,
@@ -7019,6 +7369,7 @@ export function createClientPlugin(require) {
       followupListUrl,
       followupSourcesUrl,
       followupActionUrl,
+      followupThumbUrl,
       followupErrors: FOLLOWUP_ERROR_KEYS,
       followupFailures: FOLLOWUP_FAILURE_KEYS,
       followupTiming: FOLLOWUP_TIMING_KEYS,
@@ -7060,6 +7411,9 @@ export function createClientPlugin(require) {
       filterFollowupsByScope,
       followupSubmitState,
       followupCreatePayload,
+      followupEditPayload,
+      followupEditState,
+      followupEditDirty,
       mintDraftId,
       pickPreselectedSession,
       autoOpenDecision,

@@ -34,11 +34,17 @@ export function domainTable(schema) {
  */
 export function createStorageDomainStub(log) {
   const opened = []
+  /** Durable backing per domain name, so close + open on one stub reopens prior rows. */
+  const backing = new Map()
   return {
     /** Domains opened so far, newest last; the test rewrites records through these. */
     opened,
     async open(spec) {
-      const tables = new Map()
+      let tables = backing.get(spec.name)
+      if (tables === undefined) {
+        tables = new Map()
+        backing.set(spec.name, tables)
+      }
       const domain = {
         spec,
         closed: false,
@@ -80,7 +86,11 @@ export function createStorageDomainStub(log) {
             },
             async update(key, change) {
               const current = map.get(key)
-              if (current === undefined) return undefined
+              if (current === undefined) {
+                const error = new Error(`domain '${spec.name}' table '${name}' has no record '${key}' to update`)
+                error.code = 'missing-key'
+                throw error
+              }
               const next = schema.parse(change(schema.parse(current)))
               map.set(key, next)
               return schema.parse(next)

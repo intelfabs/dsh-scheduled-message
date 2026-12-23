@@ -38,6 +38,12 @@ const ROUTES = [
   [PREFIX + '/retry', 'POST', 'buffered'],
   [PREFIX + '/continue-more', 'POST', 'buffered'],
   [PREFIX + '/auto-stop', 'POST', 'buffered'],
+  [PREFIX + '/followups/sources', 'GET', 'buffered'],
+  [PREFIX + '/followups/create', 'POST', 'streaming'],
+  [PREFIX + '/followups/list', 'GET', 'buffered'],
+  [PREFIX + '/followups/cancel', 'POST', 'buffered'],
+  [PREFIX + '/followups/retry', 'POST', 'buffered'],
+  [PREFIX + '/followups/dismiss', 'POST', 'buffered'],
 ]
 
 let assertions = 0
@@ -491,7 +497,7 @@ export async function runHostSmoke() {
   apply(host.ctx)
 
   // 1. Routes.
-  equal([...host.routes.keys()].sort(), ROUTES.map(([path]) => path).sort(), 'the Host owns exactly sixteen routes')
+  equal([...host.routes.keys()].sort(), ROUTES.map(([path]) => path).sort(), 'the Host owns exactly the timed-message and follow-up routes')
   for (const [path, method, mode] of ROUTES) {
     const route = routeOf(host.routes, path)
     ok(route.methods.includes(method), path + ' accepts ' + method)

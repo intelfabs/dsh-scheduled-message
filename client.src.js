@@ -80,6 +80,120 @@ export function createClientPlugin(require) {
     internal: 'error.generic',
   }
 
+  /** Machine error codes specific to follow-up sessions, mapped to localized copy. */
+  const FOLLOWUP_ERROR_KEYS = {
+    'invalid-request': 'followups.error.generic',
+    empty: 'followups.error.empty',
+    'invalid-id': 'followups.error.invalidId',
+    'invalid-time-zone': 'followups.error.invalidTimeZone',
+    'unknown-session': 'followups.error.unknownSession',
+    'invalid-session': 'followups.error.unknownSession',
+    'unknown-workspace': 'followups.error.unknownWorkspace',
+    'archived-session': 'followups.error.archivedSession',
+    'unsupported-session': 'followups.error.unsupportedSession',
+    'unknown-file': 'followups.error.unknownFile',
+    'unknown-receipt': 'followups.error.unknownFile',
+    'too-many-images': 'followups.error.tooManyImages',
+    'invalid-images': 'followups.error.invalidImages',
+    'text-too-long': 'followups.error.textTooLong',
+    'too-many-pending': 'followups.error.tooManyPending',
+    conflict: 'followups.error.conflict',
+    'not-waiting': 'followups.error.notWaiting',
+    'not-failed': 'followups.error.notFailed',
+    'followups-unavailable': 'followups.error.unavailable',
+    internal: 'followups.error.generic',
+  }
+
+  /**
+   * Stable Host failure codes that get a specific localized sentence. Anything
+   * else falls back to the bounded, user-safe `error` text the Host stored.
+   */
+  const FOLLOWUP_FAILURE_KEYS = {
+    'source-archived': 'followups.failure.sourceArchived',
+    'archived-source': 'followups.failure.sourceArchived',
+    'archived-session': 'followups.failure.sourceArchived',
+    'source-missing': 'followups.failure.sourceMissing',
+    'source-deleted': 'followups.failure.sourceMissing',
+    'source-unavailable': 'followups.failure.sourceMissing',
+    'unknown-session': 'followups.failure.sourceMissing',
+    'source-unsupported': 'followups.failure.sourceUnsupported',
+    'unsupported-session': 'followups.failure.sourceUnsupported',
+    'source-changed': 'followups.failure.sourceChanged',
+    'workspace-missing': 'followups.failure.workspaceMissing',
+    'unknown-workspace': 'followups.failure.workspaceMissing',
+    'destination-missing': 'followups.failure.workspaceMissing',
+    'destination-archived': 'followups.failure.promptFailed',
+    'destination-unverified': 'followups.failure.ambiguous',
+    'ownership-ambiguous': 'followups.failure.ambiguous',
+    'prompt-unconfirmed': 'followups.failure.ambiguous',
+    'create-failed': 'followups.failure.createFailed',
+    'create-session-failed': 'followups.failure.createFailed',
+    'session-create-failed': 'followups.failure.createFailed',
+    'prompt-failed': 'followups.failure.promptFailed',
+    'prompt-rejected': 'followups.failure.promptFailed',
+    'delivery-failed': 'followups.failure.promptFailed',
+    'prompt-timeout': 'followups.failure.promptTimeout',
+    'delivery-timeout': 'followups.failure.promptTimeout',
+    timeout: 'followups.failure.promptTimeout',
+    'timed-out': 'followups.failure.promptTimeout',
+    ambiguous: 'followups.failure.ambiguous',
+    'ambiguous-ownership': 'followups.failure.ambiguous',
+    'ownership-unclear': 'followups.failure.ambiguous',
+    'delivery-uncertain': 'followups.failure.ambiguous',
+    'acceptance-unclear': 'followups.failure.ambiguous',
+    'needs-review': 'followups.failure.ambiguous',
+    'attachments-unavailable': 'followups.failure.attachmentsUnavailable',
+    'unknown-file': 'followups.failure.attachmentsUnavailable',
+    'staged-files-expired': 'followups.failure.attachmentsUnavailable',
+    internal: 'followups.failure.generic',
+  }
+
+  /** Contextual timing copy for a source lookup result. */
+  const FOLLOWUP_TIMING_KEYS = {
+    'already-answered': 'followups.timing.alreadyAnswered',
+    empty: 'followups.timing.empty',
+    stopped: 'followups.timing.stopped',
+    busy: 'followups.timing.unknown',
+    unknown: 'followups.timing.unknown',
+  }
+
+  /** Waiting reasons, most actionable (requests for input) first. */
+  const FOLLOWUP_WAITING_PRIORITY = [
+    'needs-approval',
+    'needs-answer',
+    'waiting-answer',
+    'waiting-subagents',
+    'waiting-queued',
+    'waiting-goal',
+    'stopped-without-answer',
+    'checking',
+    'unverified',
+    'unknown',
+  ]
+
+  const FOLLOWUP_WAITING_KEYS = {
+    'needs-approval': 'followups.status.needsApproval',
+    'needs-answer': 'followups.status.needsAnswer',
+    'waiting-answer': 'followups.status.waitingAnswer',
+    'waiting-subagents': 'followups.status.waitingSubagents',
+    'waiting-queued': 'followups.status.waitingQueued',
+    'waiting-goal': 'followups.status.waitingGoal',
+    'stopped-without-answer': 'followups.status.stoppedWithoutAnswer',
+    checking: 'followups.status.checking',
+    unverified: 'followups.status.unverified',
+    unknown: 'followups.status.waitingUnknown',
+  }
+
+  const FOLLOWUP_SOURCE_ERROR_KEYS = {
+    'unknown-session': 'followups.sourceError.unknownSession',
+    'archived-session': 'followups.sourceError.archivedSession',
+    'unsupported-session': 'followups.sourceError.unsupportedSession',
+    'invalid-session': 'followups.sourceError.invalidSession',
+  }
+
+  const FOLLOWUP_POLL_MS = 3000
+  const FOLLOWUP_BACKOFF_MAX_MS = 30000
+
   // ---------------------------------------------------------------- stores
 
   const openRequests = new Map()
@@ -101,6 +215,10 @@ export function createClientPlugin(require) {
     // The tab and the strip share one signal: an action in either one reloads
     // both, so the sidebar badge and the list can never disagree.
     void loadAll()
+    // The Scheduled page registers this while mounted: focus/visibility and
+    // ordinary list actions also refresh the scoped follow-up rows. Unmounted
+    // pages leave it null, so follow-ups are never polled app-wide.
+    if (pageFollowupRefresh !== null) pageFollowupRefresh()
   }
 
   function setToast(sessionId, text) {
@@ -235,6 +353,7 @@ export function createClientPlugin(require) {
       dueTimer = null
       void loadAll()
     }, wait)
+    if (typeof dueTimer?.unref === 'function') dueTimer.unref()
   }
 
   /**
@@ -256,9 +375,15 @@ export function createClientPlugin(require) {
     return API + '/list-all' + scopeQuery(scope)
   }
 
-  /** The `/clear-history` URL for the same scope the list is showing. */
-  function clearHistoryUrl(scope) {
-    return API + '/clear-history' + scopeQuery(scope)
+  /**
+   * The `/clear-history` URL for the same scope the list is showing.
+   *
+   * The current client explicitly opts into clearing settled follow-ups; an old
+   * request shape still clears only scheduled messages on the Host.
+   */
+  function clearHistoryUrl(scope, includeFollowups) {
+    const base = API + '/clear-history' + scopeQuery(scope)
+    return includeFollowups === true ? base + '&includeFollowups=true' : base
   }
 
   /**
@@ -341,6 +466,218 @@ export function createClientPlugin(require) {
       throw error
     })
     return targetInFlight
+  }
+
+  // ---------------------------------------------------------------- follow-up store
+
+  /**
+   * Scoped `/followups/list` store.
+   *
+   * Only the mounted Scheduled page activates the watcher; while it is active
+   * and the list reports pending (`waiting` + `firing`) rows, one non-overlapping
+   * timer refresh runs about every three seconds. Errors keep the last good
+   * rows, double the delay up to 30 s, and a successful refresh resets it.
+   */
+  const followupState = {
+    items: [],
+    pending: 0,
+    clearable: 0,
+    loaded: false,
+    loading: false,
+    error: null,
+    scope: { kind: 'all' },
+    nowMs: 0,
+  }
+  let followupVersion = 0
+  const followupListeners = new Set()
+  let followupInFlight = null
+  let followupRequestSeq = 0
+  let followupScope = { kind: 'all' }
+  let followupWatch = false
+  let followupTimer = null
+  let followupBackoffMs = FOLLOWUP_POLL_MS
+  let pageFollowupRefresh = null
+
+  function subscribeFollowups(listener) {
+    followupListeners.add(listener)
+    return () => followupListeners.delete(listener)
+  }
+
+  function followupSnapshot() {
+    return followupVersion
+  }
+
+  function emitFollowups(patch) {
+    if (patch !== undefined) Object.assign(followupState, patch)
+    followupVersion += 1
+    for (const listener of [...followupListeners]) listener()
+  }
+
+  function normalizeFollowupScope(scope) {
+    if (scope !== null && scope !== undefined
+      && scope.kind === 'workspace'
+      && typeof scope.workspaceId === 'string'
+      && scope.workspaceId.length > 0) {
+      return { kind: 'workspace', workspaceId: scope.workspaceId }
+    }
+    return { kind: 'all' }
+  }
+
+  function sameFollowupScope(left, right) {
+    return left.kind === right.kind
+      && (left.kind === 'all' || left.workspaceId === right.workspaceId)
+  }
+
+  function followupListUrl(scope) {
+    return API + '/followups/list' + scopeQuery(scope)
+  }
+
+  function followupSourcesUrl(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return API + '/followups/sources'
+    return API + '/followups/sources?sessionId=' + encodeURIComponent(sessionId)
+  }
+
+  function followupActionUrl(action) {
+    return API + '/followups/' + action
+  }
+
+  function clearFollowupTimer() {
+    if (followupTimer !== null) {
+      clearTimeout(followupTimer)
+      followupTimer = null
+    }
+  }
+
+  function armFollowupTimer(waitMs) {
+    clearFollowupTimer()
+    if (!followupWatch) return
+    if (!(followupState.pending > 0)) return
+    const wait = Number.isFinite(waitMs) ? Math.max(0, waitMs) : followupBackoffMs
+    followupTimer = setTimeout(() => {
+      followupTimer = null
+      if (!followupWatch) return
+      if (!(followupState.pending > 0)) return
+      if (followupInFlight !== null) {
+        armFollowupTimer()
+        return
+      }
+      void loadFollowups(false)
+    }, wait)
+    if (typeof followupTimer?.unref === 'function') followupTimer.unref()
+  }
+
+  function setFollowupWatcher(active) {
+    const next = active === true
+    if (followupWatch === next) {
+      if (next && followupTimer === null && followupState.pending > 0) armFollowupTimer(FOLLOWUP_POLL_MS)
+      return
+    }
+    followupWatch = next
+    if (!followupWatch) {
+      clearFollowupTimer()
+      return
+    }
+    if (followupState.pending > 0) armFollowupTimer(FOLLOWUP_POLL_MS)
+  }
+
+  /**
+   * Load the scoped follow-up list. `force` lets an explicit action supersede an
+   * older in-flight request while the sequence number keeps the stale answer
+   * from touching state.
+   */
+  function loadFollowups(force) {
+    if (followupInFlight !== null && force !== true) return followupInFlight
+    const scope = followupScope
+    followupRequestSeq += 1
+    const seq = followupRequestSeq
+    emitFollowups({ loading: true })
+    const promise = requestJson(followupListUrl(scope), { method: 'GET' }).then((value) => {
+      if (seq === followupRequestSeq) {
+        const rawItems = Array.isArray(value?.items) ? value.items : []
+        const items = rawItems.filter(row => row !== null && row !== undefined && typeof row === 'object')
+        const pending = Number.isFinite(value?.pending) && value.pending >= 0
+          ? Math.trunc(value.pending)
+          : countFollowupPending(items)
+        const clearable = Number.isFinite(value?.clearable) && value.clearable >= 0
+          ? Math.trunc(value.clearable)
+          : countFollowupClearable(items)
+        followupBackoffMs = FOLLOWUP_POLL_MS
+        emitFollowups({
+          items,
+          pending,
+          clearable,
+          loaded: true,
+          loading: false,
+          error: null,
+          scope,
+          nowMs: Number.isFinite(value?.now) ? value.now : Date.now(),
+        })
+      }
+      return true
+    }, (error) => {
+      if (seq === followupRequestSeq) {
+        followupBackoffMs = Math.min(Math.max(FOLLOWUP_POLL_MS, followupBackoffMs * 2), FOLLOWUP_BACKOFF_MAX_MS)
+        // Preserve the last good rows and counts; only the error changes.
+        emitFollowups({ loaded: true, loading: false, error })
+      }
+      return false
+    }).then((ok) => {
+      if (seq === followupRequestSeq) {
+        followupInFlight = null
+        armFollowupTimer()
+      }
+      return ok
+    })
+    followupInFlight = promise
+    return promise
+  }
+
+  /** Immediate refresh used by mount, actions, focus and visibility return. */
+  function refreshFollowupsNow() {
+    clearFollowupTimer()
+    return loadFollowups(true)
+  }
+
+  /**
+   * Point the follow-up store at another destination scope. Rows from the old
+   * scope are filtered immediately so a count never disagrees with the filter
+   * while the fresh request runs.
+   */
+  function setFollowupScope(scope) {
+    const next = normalizeFollowupScope(scope)
+    if (sameFollowupScope(next, followupScope)) return false
+    followupScope = next
+    const items = filterFollowupsByScope(followupState.items, next)
+    emitFollowups({
+      scope: next,
+      items,
+      pending: countFollowupPending(items),
+      clearable: countFollowupClearable(items),
+      error: null,
+    })
+    followupBackoffMs = FOLLOWUP_POLL_MS
+    void loadFollowups(true)
+    return true
+  }
+
+  /** Replace one row in place (or insert it) after a create/action response. */
+  function upsertFollowup(row) {
+    if (row === null || row === undefined || typeof row !== 'object' || typeof row.id !== 'string') return false
+    if (!followupInScope(row, followupScope)) return false
+    const current = followupState.items
+    const index = current.findIndex(item => item !== null && item !== undefined && item.id === row.id)
+    const items = index >= 0
+      ? current.map((item, position) => (position === index ? row : item))
+      : [row, ...current]
+    emitFollowups({ items, pending: countFollowupPending(items) })
+    if (followupWatch) armFollowupTimer(FOLLOWUP_POLL_MS)
+    return true
+  }
+
+  function removeFollowup(id) {
+    if (typeof id !== 'string') return
+    const items = followupState.items.filter(item => item === null || item === undefined || item.id !== id)
+    emitFollowups({ items, pending: countFollowupPending(items) })
   }
 
   // ---------------------------------------------------------------- tab helpers (pure)
@@ -876,6 +1213,588 @@ export function createClientPlugin(require) {
     })
   }
 
+  // ---------------------------------------------------------------- follow-up helpers (pure)
+
+  function normalizeTiming(timing) {
+    return typeof timing === 'string' && Object.prototype.hasOwnProperty.call(FOLLOWUP_TIMING_KEYS, timing)
+      ? timing
+      : 'unknown'
+  }
+
+  function timingHintKey(timing) {
+    return FOLLOWUP_TIMING_KEYS[normalizeTiming(timing)]
+  }
+
+  function followupErrorText(t, error) {
+    const code = typeof error?.code === 'string' ? error.code : undefined
+    if (code !== undefined && Object.prototype.hasOwnProperty.call(FOLLOWUP_ERROR_KEYS, code)) {
+      return t(FOLLOWUP_ERROR_KEYS[code])
+    }
+    if (code !== undefined && Object.prototype.hasOwnProperty.call(ERROR_KEYS, code)) {
+      return t(ERROR_KEYS[code])
+    }
+    return t('followups.error.generic')
+  }
+
+  function sourceLookupErrorKey(code) {
+    if (typeof code === 'string' && Object.prototype.hasOwnProperty.call(FOLLOWUP_SOURCE_ERROR_KEYS, code)) {
+      return FOLLOWUP_SOURCE_ERROR_KEYS[code]
+    }
+    return 'followups.sourceError.generic'
+  }
+
+  /** Bound Host diagnostic text for a failed row; never throws on odd shapes. */
+  function safeBoundError(error) {
+    const raw = typeof error === 'string' ? error : (typeof error?.message === 'string' ? error.message : '')
+    // eslint-disable-next-line no-control-regex
+    return raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 500)
+  }
+
+  function normalizeSourceRow(row) {
+    if (row === null || row === undefined || typeof row !== 'object') return null
+    const id = typeof row.id === 'string' && row.id.length > 0 ? row.id : ''
+    if (id.length === 0) return null
+    const title = typeof row.title === 'string' ? row.title.trim() : ''
+    const shortId = typeof row.shortId === 'string' && row.shortId.length > 0 ? row.shortId : id.slice(0, 8)
+    return {
+      id,
+      title,
+      shortId,
+      workspaceId: typeof row.workspaceId === 'string' && row.workspaceId.length > 0 ? row.workspaceId : undefined,
+      workspaceTitle: typeof row.workspaceTitle === 'string' && row.workspaceTitle.length > 0 ? row.workspaceTitle : undefined,
+      workspacePath: typeof row.workspacePath === 'string' && row.workspacePath.length > 0 ? row.workspacePath : undefined,
+      updatedAt: typeof row.updatedAt === 'number' || typeof row.updatedAt === 'string' ? row.updatedAt : undefined,
+      blank: row.blank === true,
+    }
+  }
+
+  function sourceTimestamp(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+    if (typeof value === 'string' && value.length > 0) {
+      const parsed = Date.parse(value)
+      if (Number.isFinite(parsed)) return parsed
+    }
+    return -Infinity
+  }
+
+  function isBlankSource(row) {
+    return row !== null && row !== undefined && row.blank === true
+  }
+
+  function sourceTitleOf(t, row) {
+    if (row === null || row === undefined) return t('followups.unknownSource')
+    const title = typeof row.title === 'string' ? row.title.trim() : ''
+    if (title.length > 0) return title
+    const shortId = typeof row.shortId === 'string' && row.shortId.length > 0
+      ? row.shortId
+      : (typeof row.id === 'string' && row.id.length > 0 ? row.id.slice(0, 8) : '')
+    return shortId.length > 0 ? shortId : t('followups.unknownSource')
+  }
+
+  function followupSourceTitle(t, row) {
+    if (row === null || row === undefined) return t('followups.unknownSource')
+    const title = typeof row.sourceTitle === 'string' ? row.sourceTitle.trim() : ''
+    if (title.length > 0) return title
+    const shortId = typeof row.sourceShortId === 'string' && row.sourceShortId.length > 0
+      ? row.sourceShortId
+      : (typeof row.sourceSessionId === 'string' && row.sourceSessionId.length > 0 ? row.sourceSessionId.slice(0, 8) : '')
+    return shortId.length > 0 ? shortId : t('followups.unknownSource')
+  }
+
+  function followupDestinationTitle(t, row) {
+    const title = typeof row?.targetWorkspaceTitle === 'string' ? row.targetWorkspaceTitle.trim() : ''
+    if (title.length > 0) return title
+    const path = typeof row?.targetWorkspacePath === 'string' ? row.targetWorkspacePath.trim() : ''
+    return path.length > 0 ? path : t('followups.unknownWorkspace')
+  }
+
+  /** All eligible non-blank rows, newest first. */
+  function sortSourceRows(items) {
+    const rows = Array.isArray(items) ? items.filter(row => row !== null && row !== undefined && typeof row === 'object' && !isBlankSource(row)) : []
+    return rows.map((row, index) => ({ row, index }))
+      .sort((left, right) => {
+        const first = sourceTimestamp(left.row.updatedAt)
+        const second = sourceTimestamp(right.row.updatedAt)
+        if (first !== second) return second - first
+        return left.index - right.index
+      })
+      .map(entry => entry.row)
+  }
+
+  function latestSourceRows(items, limit) {
+    const max = Number.isFinite(limit) && limit >= 0 ? Math.trunc(limit) : 5
+    return sortSourceRows(items).slice(0, max)
+  }
+
+  function sourceMatchesQuery(row, needle) {
+    if (needle.length === 0) return true
+    const fields = [row?.title, row?.workspaceTitle, row?.workspacePath, row?.id, row?.shortId]
+    return fields.some(field => typeof field === 'string' && field.toLowerCase().includes(needle))
+  }
+
+  /** Search every eligible non-blank row by title, workspace or ID. */
+  function searchSourceRows(items, query) {
+    const needle = String(query ?? '').trim().toLowerCase()
+    return sortSourceRows(items).filter(row => sourceMatchesQuery(row, needle))
+  }
+
+  function sourceListModel(items, query) {
+    const all = sortSourceRows(items)
+    const eligibleCount = Array.isArray(items) ? items.filter(row => row !== null && row !== undefined && typeof row === 'object').length : 0
+    const needsFilter = eligibleCount > 5 || all.length > 5
+    const needle = String(query ?? '').trim().toLowerCase()
+    const rows = needle.length === 0 ? all.slice(0, 5) : all.filter(row => sourceMatchesQuery(row, needle))
+    return { needsFilter, rows, totalNonblank: all.length }
+  }
+
+  function findWorkspaceById(workspaces, id) {
+    if (typeof id !== 'string' || id.length === 0 || !Array.isArray(workspaces)) return null
+    for (const workspace of workspaces) {
+      if (workspace !== null && workspace !== undefined && workspace.id === id) return workspace
+    }
+    return null
+  }
+
+  function workspaceDisplayOf(workspace) {
+    const id = typeof workspace?.id === 'string' ? workspace.id : ''
+    const title = typeof workspace?.title === 'string' ? workspace.title.trim() : ''
+    const path = typeof workspace?.path === 'string' ? workspace.path.trim() : ''
+    return { id, title: title.length > 0 ? title : (path.length > 0 ? path : id), rawTitle: title, path }
+  }
+
+  function workspaceTitleIsDuplicate(workspaces, workspace) {
+    const raw = typeof workspace?.title === 'string' ? workspace.title.trim() : ''
+    if (raw.length === 0 || !Array.isArray(workspaces)) return false
+    let count = 0
+    for (const candidate of workspaces) {
+      if (candidate !== null && candidate !== undefined && typeof candidate.title === 'string' && candidate.title.trim() === raw) {
+        count += 1
+        if (count > 1) return true
+      }
+    }
+    return false
+  }
+
+  function workspaceOptionLabel(workspace, workspaces) {
+    const display = workspaceDisplayOf(workspace)
+    if (display.path.length > 0 && display.rawTitle.length > 0 && workspaceTitleIsDuplicate(workspaces, workspace)) {
+      return display.rawTitle + ' — ' + display.path
+    }
+    return display.title
+  }
+
+  function workspaceInfoForRow(row, workspaces) {
+    const byId = findWorkspaceById(workspaces, row?.workspaceId)
+    if (byId !== null) {
+      const display = workspaceDisplayOf(byId)
+      return {
+        id: display.id,
+        title: display.rawTitle.length > 0 ? display.rawTitle : display.title,
+        path: display.path,
+        duplicate: workspaceTitleIsDuplicate(workspaces, byId),
+        found: true,
+      }
+    }
+    const title = typeof row?.workspaceTitle === 'string' ? row.workspaceTitle.trim() : ''
+    const path = typeof row?.workspacePath === 'string' ? row.workspacePath.trim() : ''
+    return {
+      id: typeof row?.workspaceId === 'string' ? row.workspaceId : '',
+      title: title.length > 0 ? title : path,
+      path,
+      duplicate: false,
+      found: false,
+    }
+  }
+
+  function sourceWorkspaceLine(t, row, workspaces) {
+    const info = workspaceInfoForRow(row, workspaces)
+    if (info.title.length === 0) return t('followups.ungrouped')
+    if (info.path.length > 0 && info.duplicate && info.path !== info.title) return info.title + ' — ' + info.path
+    return info.title
+  }
+
+  /** Relative time that does not depend on the host locale files. */
+  function relativeTimeText(t, updatedAt, nowMs, locale) {
+    const ms = sourceTimestamp(updatedAt)
+    if (!Number.isFinite(ms)) return ''
+    const now = Number.isFinite(nowMs) ? nowMs : Date.now()
+    const diff = Math.max(0, now - ms)
+    if (diff < 60_000) return t('followups.time.justNow')
+    if (diff < 3_600_000) return t('followups.time.minutesAgo', { count: Math.floor(diff / 60_000) })
+    if (diff < 86_400_000) return t('followups.time.hoursAgo', { count: Math.floor(diff / 3_600_000) })
+    if (diff < 7 * 86_400_000) return t('followups.time.daysAgo', { count: Math.floor(diff / 86_400_000) })
+    try {
+      return new Intl.DateTimeFormat(locale || currentLocale(), { month: 'short', day: 'numeric' }).format(new Date(ms))
+    } catch {
+      return ''
+    }
+  }
+
+  function sourceDuplicateTitles(rows) {
+    const counts = new Map()
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row === null || row === undefined) continue
+      const title = typeof row.title === 'string' ? row.title.trim().toLowerCase() : ''
+      if (title.length === 0) continue
+      counts.set(title, (counts.get(title) ?? 0) + 1)
+    }
+    return counts
+  }
+
+  function sourceNeedsShortId(row, duplicateCounts) {
+    const title = typeof row?.title === 'string' ? row.title.trim().toLowerCase() : ''
+    if (title.length === 0) return true
+    return (duplicateCounts?.get(title) ?? 0) > 1
+  }
+
+  function attachmentNamesOf(row) {
+    const raw = Array.isArray(row?.attachments) ? row.attachments : []
+    const names = []
+    for (const entry of raw) {
+      if (typeof entry === 'string' && entry.trim().length > 0) names.push(entry.trim())
+      else if (entry !== null && entry !== undefined && typeof entry.name === 'string' && entry.name.trim().length > 0) names.push(entry.name.trim())
+    }
+    return names
+  }
+
+  function followupAttachmentCount(row) {
+    const images = Number.isFinite(row?.imageCount) && row.imageCount > 0 ? Math.trunc(row.imageCount) : 0
+    const files = Number.isFinite(row?.fileCount) && row.fileCount > 0 ? Math.trunc(row.fileCount) : 0
+    if (images + files > 0) return images + files
+    return attachmentNamesOf(row).length
+  }
+
+  function followupPreview(t, row) {
+    const text = typeof row?.text === 'string' ? row.text : ''
+    if (text.trim().length > 0) return firstLine(text, 2)
+    const names = attachmentNamesOf(row)
+    const images = Number.isFinite(row?.imageCount) && row.imageCount > 0 ? Math.trunc(row.imageCount) : 0
+    const files = Number.isFinite(row?.fileCount) && row.fileCount > 0 ? Math.trunc(row.fileCount) : 0
+    if (names.length > 0) {
+      return names.join(', ') + (images > 0 ? ' · ' + t(images === 1 ? 'attachments.image' : 'attachments.images', { count: images }) : '')
+    }
+    if (images + files > 0) return attachmentSummary(t, images, files)
+    return t('panel.noText')
+  }
+
+  function pickWaitingReason(row) {
+    const reasons = Array.isArray(row?.waitingReasons) ? row.waitingReasons : null
+    if (reasons !== null) {
+      for (const candidate of FOLLOWUP_WAITING_PRIORITY) {
+        if (reasons.includes(candidate)) return candidate
+      }
+      return 'unknown'
+    }
+    const reason = typeof row?.waitingReason === 'string' ? row.waitingReason : 'unknown'
+    return Object.prototype.hasOwnProperty.call(FOLLOWUP_WAITING_KEYS, reason) ? reason : 'unknown'
+  }
+
+  /**
+   * Pure view model for one follow-up row. Keeps the status wording, tone and
+   * available actions in one place so the page and the tests agree.
+   */
+  function followupView(row) {
+    const status = typeof row?.status === 'string' ? row.status : 'unknown'
+    const recovery = typeof row?.recoveryAction === 'string' ? row.recoveryAction : null
+    const actions = {
+      openSource: typeof row?.sourceSessionId === 'string' && row.sourceSessionId.length > 0,
+      cancel: status === 'waiting',
+      retry: status === 'failed' && recovery === 'retry',
+      review: status === 'failed' && recovery === 'review',
+      dismiss: status === 'failed',
+      open: status === 'started' && typeof row?.newSessionId === 'string' && row.newSessionId.length > 0,
+    }
+    if (status === 'waiting') {
+      const reason = pickWaitingReason(row)
+      const tone = reason === 'needs-approval' || reason === 'needs-answer'
+        ? 'attention'
+        : (reason === 'stopped-without-answer' ? 'warn' : 'active')
+      return {
+        status,
+        kind: 'active',
+        key: FOLLOWUP_WAITING_KEYS[reason],
+        params: {},
+        detail: null,
+        tone,
+        actions,
+      }
+    }
+    if (status === 'firing') {
+      return { status, kind: 'active', key: 'followups.status.firing', params: {}, detail: null, tone: 'active', actions }
+    }
+    if (status === 'failed') {
+      const code = typeof row?.failureCode === 'string' ? row.failureCode : ''
+      const mapped = Object.prototype.hasOwnProperty.call(FOLLOWUP_FAILURE_KEYS, code) ? FOLLOWUP_FAILURE_KEYS[code] : null
+      const detail = mapped === null ? safeBoundError(row?.error) : ''
+      return {
+        status,
+        kind: 'active',
+        key: mapped,
+        params: {},
+        detail: detail.length > 0 ? detail : null,
+        tone: 'error',
+        actions,
+      }
+    }
+    if (status === 'started') {
+      return { status, kind: 'recent', key: 'followups.status.started', params: {}, detail: null, tone: 'done', actions }
+    }
+    if (status === 'cancelled') {
+      return { status, kind: 'recent', key: 'followups.status.cancelled', params: {}, detail: null, tone: 'muted', actions: { ...actions, openSource: false, cancel: false, retry: false, review: false, dismiss: false, open: false } }
+    }
+    return { status, kind: 'active', key: 'followups.status.unknown', params: {}, detail: null, tone: 'muted', actions }
+  }
+
+  function followupStatusText(t, row) {
+    const view = followupView(row)
+    if (typeof view.key === 'string' && view.key.length > 0) return t(view.key, view.params)
+    if (typeof view.detail === 'string' && view.detail.length > 0) return view.detail
+    return t('followups.failure.generic')
+  }
+
+  function reviewTargetId(row) {
+    if (typeof row?.newSessionId === 'string' && row.newSessionId.length > 0) return row.newSessionId
+    if (typeof row?.sourceSessionId === 'string' && row.sourceSessionId.length > 0) return row.sourceSessionId
+    return null
+  }
+
+  function countFollowupPending(rows) {
+    let count = 0
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row !== null && row !== undefined && (row.status === 'waiting' || row.status === 'firing')) count += 1
+    }
+    return count
+  }
+
+  function countFollowupClearable(rows) {
+    let count = 0
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row !== null && row !== undefined && (row.status === 'started' || row.status === 'cancelled')) count += 1
+    }
+    return count
+  }
+
+  function followupInScope(row, scope) {
+    const normalized = scope !== null && scope !== undefined && scope.kind === 'workspace' ? scope : { kind: 'all' }
+    if (normalized.kind === 'all') return true
+    return row !== null && row !== undefined && row.targetWorkspaceId === normalized.workspaceId
+  }
+
+  function filterFollowupsByScope(rows, scope) {
+    const list = Array.isArray(rows) ? rows : []
+    if (scope === null || scope === undefined || scope.kind !== 'workspace') return list
+    return list.filter(row => followupInScope(row, scope))
+  }
+
+  /**
+   * Pure validation for the dialog's primary action and field hints.
+   */
+  function followupSubmitState(input) {
+    const initializing = input?.initializing === true
+    const pickerOpen = input?.pickerOpen === true
+    const selected = input?.selected ?? null
+    const hasSelected = selected !== null && selected !== undefined
+      && typeof selected.id === 'string' && selected.id.length > 0
+    const workspaces = Array.isArray(input?.workspaces) ? input.workspaces : []
+    const override = typeof input?.destOverride === 'string' && input.destOverride.length > 0
+      ? input.destOverride
+      : null
+    const sourceWorkspaceId = hasSelected && typeof selected.workspaceId === 'string' && selected.workspaceId.length > 0
+      ? selected.workspaceId
+      : null
+    const intendedDestId = override ?? sourceWorkspaceId
+    const destWorkspace = intendedDestId === null ? null : findWorkspaceById(workspaces, intendedDestId)
+    let sourceProblem = null
+    if (!initializing) {
+      if (pickerOpen) sourceProblem = hasSelected ? 'followups.needSelection' : 'followups.needSource'
+      else if (!hasSelected) sourceProblem = 'followups.needSource'
+    }
+    let destProblem = null
+    let destWorkspaceId = null
+    if (!initializing) {
+      if (intendedDestId === null) destProblem = 'followups.destChoose'
+      else if (destWorkspace === null) destProblem = 'followups.destMissing'
+      else destWorkspaceId = destWorkspace.id
+    }
+    const text = typeof input?.text === 'string' ? input.text : ''
+    const hasText = text.trim().length > 0
+    const images = Array.isArray(input?.images) ? input.images : []
+    const files = Array.isArray(input?.files) ? input.files : []
+    const uploads = Array.isArray(input?.uploads) ? input.uploads : []
+    const validFiles = files.filter(file => file !== null && file !== undefined
+      && typeof file.fileId === 'string' && file.fileId.length > 0 && file.expired !== true).length
+    const expired = files.some(file => file !== null && file !== undefined && file.expired === true)
+    const uploadsBlocking = uploads.length > 0
+    const hasAttachment = images.length > 0 || validFiles > 0
+    const uploadProblem = expired
+      ? 'followups.attachmentsExpired'
+      : (uploadsBlocking ? 'followups.uploadsPending' : null)
+    const contentProblem = hasText || hasAttachment ? null : 'followups.contentEmpty'
+    const canSubmit = !initializing && !pickerOpen && hasSelected
+      && sourceProblem === null && destProblem === null && uploadProblem === null
+      && (hasText || hasAttachment)
+    return {
+      canSubmit,
+      sourceProblem,
+      destProblem,
+      contentProblem,
+      uploadProblem,
+      destWorkspaceId,
+      hasSelected,
+      hasText,
+      hasAttachment,
+      intendedDestId,
+    }
+  }
+
+  function followupCreatePayload(input) {
+    const images = Array.isArray(input?.images) ? input.images : []
+    const files = Array.isArray(input?.files) ? input.files : []
+    return {
+      id: String(input?.id ?? ''),
+      sourceSessionId: String(input?.sourceSessionId ?? ''),
+      targetWorkspaceId: String(input?.targetWorkspaceId ?? ''),
+      text: typeof input?.text === 'string' ? input.text : '',
+      images: images.map(image => ({
+        data: image.data,
+        mediaType: image.mediaType,
+        ...(typeof image.name === 'string' && image.name.length > 0 ? { name: image.name } : {}),
+      })),
+      fileIds: files
+        .filter(file => file !== null && file !== undefined
+          && typeof file.fileId === 'string' && file.fileId.length > 0 && file.expired !== true)
+        .map(file => file.fileId),
+      timeZone: typeof input?.timeZone === 'string' && input.timeZone.length > 0 ? input.timeZone : 'UTC',
+    }
+  }
+
+  /** Client UUID for one unchanged draft; reused across retries of that draft. */
+  function mintDraftId() {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+    } catch {
+      // fall through to the manual form
+    }
+    const bytes = new Uint8Array(16)
+    let filled = false
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        crypto.getRandomValues(bytes)
+        filled = true
+      }
+    } catch {
+      filled = false
+    }
+    if (!filled) {
+      for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256)
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')
+    return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20)
+  }
+
+  /**
+   * Pick the current non-blank root only when exactly one snapshot row is
+   * retained by the main view. Missing/ambiguous/blank answers null.
+   */
+  function pickPreselectedSession(byId) {
+    if (byId === null || byId === undefined || typeof byId !== 'object') return null
+    const entries = Object.entries(byId).filter(([, row]) => row !== null && row !== undefined && typeof row === 'object')
+    const mainRows = entries.filter(([, row]) => Number(row?.retainedBy?.mainView ?? 0) > 0)
+    if (mainRows.length !== 1) return null
+    const [key, row] = mainRows[0]
+    if (row.blank === true) return null
+    const explicit = typeof row.id === 'string' && row.id.length > 0
+      ? row.id
+      : (typeof row.sessionId === 'string' && row.sessionId.length > 0 ? row.sessionId : null)
+    const id = explicit ?? (typeof key === 'string' && key.length > 0 ? key : null)
+    return typeof id === 'string' && id.length > 0 ? id : null
+  }
+
+  function autoOpenDecision(input) {
+    const row = input?.row
+    const intent = input?.intent
+    const sessionId = typeof row?.newSessionId === 'string' && row.newSessionId.length > 0 ? row.newSessionId : null
+    const checks = {
+      intentMatches: intent !== null && intent !== undefined && typeof intent.id === 'string'
+        && row !== null && row !== undefined && intent.id === row.id && row.status === 'started',
+      unchangedScope: input?.unchangedScope === true,
+      focused: input?.focused === true,
+      visible: input?.visible === true,
+      panelActive: input?.activePanelId === PANEL_ID,
+      noDialogOrDraft: !(input?.hasDialog === true) && !(input?.hasDraft === true),
+      noActiveInput: !(input?.activeInput === true),
+      noPendingAction: !(input?.pendingAction === true),
+      hasSessionId: sessionId !== null,
+      canNavigate: input?.canNavigate === true,
+    }
+    const open = Object.values(checks).every(Boolean)
+    return { open, sessionId: open ? sessionId : null, checks }
+  }
+
+  function clearHistoryNotice(t, removed, followupsRemoved, followupsFailed) {
+    const parts = []
+    if (Number.isFinite(removed) && removed > 0) {
+      parts.push(t(removed === 1 ? 'panel.noticeClearedOne' : 'panel.noticeClearedMany', { count: removed }))
+    }
+    if (Number.isFinite(followupsRemoved) && followupsRemoved > 0) {
+      parts.push(t(followupsRemoved === 1 ? 'followups.clearedOne' : 'followups.clearedMany', { count: followupsRemoved }))
+    }
+    let text = parts.length > 0 ? parts.join(' · ') : t('followups.clearedNone')
+    if (Number.isFinite(followupsFailed) && followupsFailed > 0) {
+      text += ' ' + t('followups.clearedFailed', { count: followupsFailed })
+    }
+    return text
+  }
+
+  async function copyTextToClipboard(text) {
+    const value = String(text ?? '')
+    if (value.length === 0) return false
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard !== undefined
+        && navigator.clipboard !== null && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(value)
+        return true
+      }
+    } catch {
+      // fall through to the selection fallback
+    }
+    try {
+      if (typeof document === 'undefined' || document.body === undefined || document.body === null
+        || typeof document.createElement !== 'function') return false
+      const area = document.createElement('textarea')
+      area.value = value
+      area.setAttribute('readonly', '')
+      area.style.position = 'fixed'
+      area.style.top = '-1000px'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      if (typeof area.select === 'function') area.select()
+      const ok = typeof document.execCommand === 'function' && document.execCommand('copy') === true
+      if (typeof area.remove === 'function') area.remove()
+      else if (typeof document.body.removeChild === 'function') document.body.removeChild(area)
+      return ok
+    } catch {
+      return false
+    }
+  }
+
+  function layoutActivePanelId() {
+    try {
+      return services.layout?.panelInfo?.getSnapshot?.()?.activePanelId
+    } catch {
+      return undefined
+    }
+  }
+
+  function isEditableElement(element) {
+    if (element === null || element === undefined || typeof element !== 'object') return false
+    const tag = typeof element.tagName === 'string' ? element.tagName.toUpperCase() : ''
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+    return element.isContentEditable === true
+  }
+
 
   /**
    * The session's current model id, read from the same shared directory the
@@ -1029,7 +1948,23 @@ export function createClientPlugin(require) {
    * service the scope never runs and the feature that needs it degrades to a
    * no-op.
    */
-  const services = { sessions: undefined, layout: undefined, modelDirectories: undefined }
+  const services = { sessions: undefined, layout: undefined, modelDirectories: undefined, uiWorkspace: undefined }
+  let servicesVersion = 0
+  const servicesListeners = new Set()
+
+  function subscribeServices(listener) {
+    servicesListeners.add(listener)
+    return () => servicesListeners.delete(listener)
+  }
+
+  function servicesSnapshot() {
+    return servicesVersion
+  }
+
+  function bumpServices() {
+    servicesVersion += 1
+    for (const listener of [...servicesListeners]) listener()
+  }
 
   function errorText(t, error) {
     const code = error?.code
@@ -1050,8 +1985,11 @@ export function createClientPlugin(require) {
     }
     if (body?.ok !== true) {
       const failure = body?.error
+      const currentRow = failure?.current !== undefined ? failure.current : body?.current
       throw Object.assign(new Error(failure?.message ?? `HTTP ${response.status}`), {
         code: typeof failure?.code === 'string' ? failure.code : 'internal',
+        ...(currentRow !== undefined ? { current: currentRow } : {}),
+        statusCode: response.status,
       })
     }
     return body.value
@@ -2169,6 +3107,9 @@ export function createClientPlugin(require) {
     const zone = useMemo(currentZone, [])
     const locale = useMemo(currentLocale, [])
     useSyncExternalStore(subscribeAll, allSnapshot, () => 0)
+    const followupVersion = useSyncExternalStore(subscribeFollowups, followupSnapshot, () => 0)
+    const servicesVersion = useSyncExternalStore(subscribeServices, servicesSnapshot, () => 0)
+    const followupHeadingId = useId()
     const items = allState.items
     const [busyId, setBusyId] = useState(null)
     const [confirmId, setConfirmId] = useState(null)
@@ -2182,27 +3123,233 @@ export function createClientPlugin(require) {
     const [repeating, setRepeating] = useState(null)
     const refresh = useRefreshSignal()
 
+    // Follow-up UI state. Dialog drafts live inside FollowupDialog; the page
+    // keeps only row actions, notices and the in-memory auto-open intent.
+    const [dialogOpen, setDialogOpen] = useState(false)
+    const [followupBusyId, setFollowupBusyId] = useState(null)
+    const [cancelConfirmId, setCancelConfirmId] = useState(null)
+    const [recentOpen, setRecentOpen] = useState(false)
+    const [followupNotice, setFollowupNotice] = useState(null)
+    const [readyNotice, setReadyNotice] = useState(null)
+    const autoOpenRef = useRef(null)
+    const prevStatusRef = useRef(new Map())
+    const transitionsInitializedRef = useRef(false)
+    const suppressReadyIdRef = useRef(null)
+    const dialogOpenRef = useRef(false)
+    const editingRef = useRef(null)
+    const confirmClearRef = useRef(false)
+    const pendingActionsRef = useRef(0)
+    const mountedRef = useRef(false)
+    const followupBusyRef = useRef(false)
+    const scopeRef = useRef('all')
+
+    const effectiveScope = scope === 'workspace' && workspaceFilter !== null
+      ? { kind: 'workspace', workspaceId: workspaceFilter.workspaceId }
+      : { kind: 'all' }
+    const scopeKey = effectiveScope.kind === 'workspace' ? 'workspace:' + effectiveScope.workspaceId : 'all'
+    dialogOpenRef.current = dialogOpen
+    editingRef.current = editing
+    confirmClearRef.current = confirmClear
+    scopeRef.current = scopeKey
+
+    const dropAutoOpen = () => {
+      autoOpenRef.current = null
+    }
+    const beginPendingAction = () => {
+      pendingActionsRef.current = (pendingActionsRef.current ?? 0) + 1
+    }
+    const endPendingAction = () => {
+      pendingActionsRef.current = Math.max(0, (pendingActionsRef.current ?? 0) - 1)
+    }
+    const setDialogOpenTracked = (open) => {
+      dialogOpenRef.current = open
+      setDialogOpen(open)
+    }
+    const setEditingTracked = (value) => {
+      editingRef.current = value
+      setEditing(value)
+    }
+    const setConfirmClearTracked = (value) => {
+      confirmClearRef.current = value
+      setConfirmClear(value)
+    }
+
     useEffect(() => {
+      mountedRef.current = true
+      pageFollowupRefresh = () => {
+        void refreshFollowupsNow()
+      }
       void loadAll()
+      void refreshFollowupsNow()
+      const pageVisible = () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
+      setFollowupWatcher(pageVisible())
       const onFocus = () => {
         bumpRefresh()
       }
-      const onVisible = () => {
-        if (typeof document === 'undefined' || document.visibilityState === 'visible') bumpRefresh()
+      const onBlur = () => {
+        autoOpenRef.current = null
       }
-      window.addEventListener('focus', onFocus)
-      document.addEventListener('visibilitychange', onVisible)
+      const onOffline = () => {
+        autoOpenRef.current = null
+      }
+      const onVisible = () => {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          setFollowupWatcher(true)
+          bumpRefresh()
+        } else {
+          autoOpenRef.current = null
+          setFollowupWatcher(false)
+        }
+      }
+      const hasWindow = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+      const hasDocument = typeof document !== 'undefined' && typeof document.addEventListener === 'function'
+      if (hasWindow) {
+        window.addEventListener('focus', onFocus)
+        window.addEventListener('blur', onBlur)
+        window.addEventListener('offline', onOffline)
+      }
+      if (hasDocument) document.addEventListener('visibilitychange', onVisible)
       return () => {
-        window.removeEventListener('focus', onFocus)
-        document.removeEventListener('visibilitychange', onVisible)
+        mountedRef.current = false
+        pageFollowupRefresh = null
+        setFollowupWatcher(false)
+        autoOpenRef.current = null
+        if (hasWindow) {
+          window.removeEventListener('focus', onFocus)
+          window.removeEventListener('blur', onBlur)
+          window.removeEventListener('offline', onOffline)
+        }
+        if (hasDocument) document.removeEventListener('visibilitychange', onVisible)
       }
     }, [])
 
     useEffect(() => {
       if (notice === null) return undefined
-      const timer = setTimeout(() => setNotice(null), 5000)
+      const captured = notice
+      const timer = setTimeout(() => setNotice(current => (current === captured ? null : current)), 5000)
       return () => clearTimeout(timer)
     }, [notice])
+
+    useEffect(() => {
+      if (followupNotice === null) return undefined
+      const captured = followupNotice
+      const timer = setTimeout(() => setFollowupNotice(current => (current === captured ? null : current)), 9000)
+      return () => clearTimeout(timer)
+    }, [followupNotice])
+
+    // Keep the follow-up store pointed at the same All / This workspace scope
+    // as the scheduled list. Scope changes also drop any auto-open intent.
+    useEffect(() => {
+      setFollowupScope(effectiveScope)
+    }, [scopeKey])
+
+    useEffect(() => {
+      autoOpenRef.current = null
+    }, [scopeKey])
+
+    // Navigation (changing the active main panel) invalidates the in-memory
+    // intent before any late follow-up response could arrive.
+    useEffect(() => {
+      const info = services.layout?.panelInfo
+      if (info === null || info === undefined || typeof info.subscribe !== 'function') return undefined
+      const read = () => {
+        try {
+          return info.getSnapshot?.()?.activePanelId ?? null
+        } catch {
+          return null
+        }
+      }
+      let last = read()
+      if (last !== null && last !== PANEL_ID) autoOpenRef.current = null
+      const unsubscribe = info.subscribe(() => {
+        const next = read()
+        if (next !== last) {
+          last = next
+          autoOpenRef.current = null
+        }
+      })
+      return typeof unsubscribe === 'function' ? unsubscribe : undefined
+    }, [servicesVersion])
+
+    // Detect newly accepted follow-ups (ready notice), and consume the one
+    // in-memory auto-open intent only when every guard holds at that moment.
+    useEffect(() => {
+      const rows = followupState.items
+      if (!transitionsInitializedRef.current) {
+        if (!followupState.loaded) return
+        const baseline = new Map()
+        for (const row of rows) {
+          if (row !== null && row !== undefined && typeof row.id === 'string') baseline.set(row.id, row.status)
+        }
+        prevStatusRef.current = baseline
+        transitionsInitializedRef.current = true
+        if (followupState.error !== null) autoOpenRef.current = null
+        return
+      }
+      const statuses = prevStatusRef.current instanceof Map ? prevStatusRef.current : new Map()
+      prevStatusRef.current = statuses
+      const newlyStarted = []
+      for (const row of rows) {
+        if (row === null || row === undefined || typeof row.id !== 'string') continue
+        const previous = statuses.get(row.id)
+        if (row.status === 'started' && previous !== undefined && previous !== 'started') newlyStarted.push(row)
+        statuses.set(row.id, row.status)
+      }
+      if (followupState.error !== null) autoOpenRef.current = null
+      const intent = autoOpenRef.current
+      if (intent !== null) {
+        const row = rows.find(candidate => candidate !== null && candidate !== undefined && candidate.id === intent.id)
+        if (row === undefined) {
+          if (followupState.loaded && followupState.error === null) autoOpenRef.current = null
+        } else if (row.status === 'cancelled' || row.status === 'failed') {
+          autoOpenRef.current = null
+        } else if (row.status === 'started') {
+          // Consume first: no late response or second tick may reuse the intent.
+          autoOpenRef.current = null
+          const focused = typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+            ? document.hasFocus() === true
+            : false
+          const visible = typeof document !== 'undefined' && document.visibilityState === 'visible'
+          const decision = autoOpenDecision({
+            intent,
+            row,
+            unchangedScope: intent.scopeKey === scopeRef.current,
+            focused,
+            visible,
+            activePanelId: layoutActivePanelId(),
+            hasDialog: dialogOpenRef.current === true || editingRef.current !== null || confirmClearRef.current === true,
+            hasDraft: false,
+            activeInput: isEditableElement(typeof document === 'undefined' ? null : document.activeElement),
+            pendingAction: (pendingActionsRef.current ?? 0) > 0,
+            canNavigate: typeof services.uiWorkspace?.openSession === 'function',
+          })
+          if (decision.open) {
+            let opened = false
+            try {
+              services.uiWorkspace.openSession(decision.sessionId)
+              opened = true
+            } catch {
+              opened = false
+            }
+            if (opened) suppressReadyIdRef.current = row.id
+          }
+        }
+      }
+      let noticeRow = null
+      for (const row of newlyStarted) {
+        if (row.id === suppressReadyIdRef.current) continue
+        if (typeof row.newSessionId !== 'string' || row.newSessionId.length === 0) continue
+        if (noticeRow === null) {
+          noticeRow = row
+        } else {
+          const first = sourceTimestamp(row.promptAcceptedAt ?? row.updatedAt ?? row.createdAt)
+          const second = sourceTimestamp(noticeRow.promptAcceptedAt ?? noticeRow.updatedAt ?? noticeRow.createdAt)
+          if (first >= second) noticeRow = row
+        }
+      }
+      suppressReadyIdRef.current = null
+      if (noticeRow !== null) setReadyNotice({ id: noticeRow.id, sessionId: noticeRow.newSessionId })
+    }, [followupVersion, servicesVersion])
 
     // Resolve "This workspace" from the last open conversation. Without a
     // mapping the control stays hidden and the list stays on All.
@@ -2215,6 +3362,7 @@ export function createClientPlugin(require) {
         if (filter === null) {
           setScope('all')
           setListScope({ kind: 'all' })
+          setFollowupScope({ kind: 'all' })
         }
       }
       if (targetCache.value !== null) apply(targetCache.value)
@@ -2239,6 +3387,8 @@ export function createClientPlugin(require) {
     }, [refresh])
 
     const act = (record, path, noticeKey) => {
+      dropAutoOpen()
+      beginPendingAction()
       setBusyId(record.id)
       postJson(API + '/' + path, { id: record.id }).then(() => {
         if (path === 'cancel') clearToast()
@@ -2249,6 +3399,7 @@ export function createClientPlugin(require) {
       }).then(() => {
         setBusyId(null)
         setConfirmId(null)
+        endPendingAction()
       })
     }
 
@@ -2261,12 +3412,25 @@ export function createClientPlugin(require) {
      * than a guess made from the rows this tab happens to show.
      */
     const clearHistory = () => {
+      dropAutoOpen()
+      beginPendingAction()
       setClearing(true)
-      postJson(clearHistoryUrl(allScope), {}).then((value) => {
+      postJson(clearHistoryUrl(allScope, true), {}).then((value) => {
         const removed = Number.isFinite(value?.removed) && value.removed > 0 ? Math.trunc(value.removed) : 0
+        const followupsRemoved = Number.isFinite(value?.followupsRemoved) && value.followupsRemoved > 0
+          ? Math.trunc(value.followupsRemoved)
+          : 0
+        const rawFailed = value?.followupsFailed
+        const followupsFailed = Array.isArray(rawFailed)
+          ? rawFailed.length
+          : (Number.isFinite(rawFailed) && rawFailed > 0 ? Math.trunc(rawFailed) : 0)
         setSentOpen(false)
+        if (followupsRemoved > 0) {
+          setRecentOpen(false)
+          setReadyNotice(null)
+        }
         bumpRefresh()
-        setNotice(t(removed === 1 ? 'panel.noticeClearedOne' : 'panel.noticeClearedMany', { count: removed }))
+        setNotice(clearHistoryNotice(t, removed, followupsRemoved, followupsFailed))
       }, (error) => {
         // A 404 here means the page is newer than the Host half that is running:
         // the bundle is served from disk on a refresh, but the routes are only
@@ -2275,23 +3439,170 @@ export function createClientPlugin(require) {
         setNotice(message.includes('404') ? t('panel.clearHistoryUnavailable') : errorText(t, error))
       }).then(() => {
         setClearing(false)
-        setConfirmClear(false)
+        setConfirmClearTracked(false)
+        endPendingAction()
       })
     }
 
     const openEditor = (record, element) => {
+      dropAutoOpen()
       let opener = element === undefined ? null : element
       if (opener === null && typeof document !== 'undefined' && document.activeElement !== null) {
         const card = document.activeElement.closest === undefined ? null : document.activeElement.closest('.dsm-card')
         if (card !== null && card !== undefined) opener = card
       }
-      setEditing({ id: record.id, opener })
+      setEditingTracked({ id: record.id, opener })
     }
 
     const closeEditor = () => {
-      setEditing(null)
+      setEditingTracked(null)
       bumpRefresh()
     }
+
+    const copySessionFeedback = (sessionId) => {
+      void copyTextToClipboard(sessionId).then((ok) => {
+        if (!mountedRef.current) return
+        setFollowupNotice({ type: 'text', text: t(ok ? 'followups.copied' : 'followups.copyFailed') })
+      })
+    }
+
+    const openKnownSession = (sessionId) => {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return
+      dropAutoOpen()
+      if (typeof services.uiWorkspace?.openSession === 'function') {
+        try {
+          services.uiWorkspace.openSession(sessionId)
+          return
+        } catch {
+          // fall through to the copy affordance
+        }
+      }
+      copySessionFeedback(sessionId)
+    }
+
+    const openFollowupDialog = () => {
+      dropAutoOpen()
+      setCancelConfirmId(null)
+      setDialogOpenTracked(true)
+    }
+
+    const closeFollowupDialog = () => {
+      setDialogOpenTracked(false)
+    }
+
+    const handleFollowupCreated = (row, info) => {
+      setDialogOpenTracked(false)
+      const currentScope = scopeRef.current
+      const targetWorkspaceId = typeof row?.targetWorkspaceId === 'string' ? row.targetWorkspaceId : ''
+      if (row === null || row === undefined || typeof row.id !== 'string') {
+        autoOpenRef.current = null
+        setFollowupNotice({ type: 'text', text: t('followups.noticeQueued') })
+        refreshFollowupsNow()
+        return
+      }
+      const inScope = row !== null && row !== undefined && typeof row.id === 'string'
+        && (currentScope === 'all' || currentScope === 'workspace:' + targetWorkspaceId)
+      if (inScope) {
+        upsertFollowup(row)
+        const visible = typeof document !== 'undefined' && document.visibilityState === 'visible'
+        const focused = typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+          ? document.hasFocus() === true
+          : false
+        const canArm = visible && focused && layoutActivePanelId() === PANEL_ID
+          && typeof services.uiWorkspace?.openSession === 'function'
+        autoOpenRef.current = canArm ? { id: row.id, scopeKey: currentScope } : null
+        setFollowupNotice({ type: 'queued', text: t('followups.noticeQueued'), armed: canArm })
+      } else {
+        autoOpenRef.current = null
+        const rowTitle = typeof row?.targetWorkspaceTitle === 'string' ? row.targetWorkspaceTitle.trim() : ''
+        const infoTitle = typeof info?.workspaceTitle === 'string' ? info.workspaceTitle.trim() : ''
+        const rowPath = typeof row?.targetWorkspacePath === 'string' ? row.targetWorkspacePath.trim() : ''
+        const workspaceName = rowTitle.length > 0
+          ? rowTitle
+          : (infoTitle.length > 0 ? infoTitle : (rowPath.length > 0 ? rowPath : t('followups.unknownWorkspace')))
+        setFollowupNotice({ type: 'hidden', workspace: workspaceName })
+      }
+      refreshFollowupsNow()
+    }
+
+    const actFollowup = (row, action) => {
+      if (row === null || row === undefined || typeof row.id !== 'string') return
+      if (followupBusyRef.current === true) return
+      dropAutoOpen()
+      followupBusyRef.current = true
+      beginPendingAction()
+      setFollowupBusyId(row.id)
+      setCancelConfirmId(null)
+      setFollowupNotice(null)
+      postJson(followupActionUrl(action), { id: row.id, updatedAt: row.updatedAt }).then((value) => {
+        if (!mountedRef.current) return
+        const next = value?.followup
+        if (next !== null && next !== undefined && typeof next === 'object') {
+          upsertFollowup(next)
+          if (action === 'cancel') {
+            setFollowupNotice({
+              type: 'text',
+              text: next.status === 'cancelled' ? t('followups.noticeCancelled') : t('followups.noticeChanged'),
+            })
+          } else if (action === 'dismiss') {
+            setFollowupNotice({ type: 'text', text: t('followups.noticeDismissed') })
+          } else if (action === 'retry') {
+            setFollowupNotice({ type: 'text', text: t('followups.noticeRetried') })
+          }
+        } else if (action === 'dismiss') {
+          removeFollowup(row.id)
+          setFollowupNotice({ type: 'text', text: t('followups.noticeDismissed') })
+        }
+        refreshFollowupsNow()
+      }, (error) => {
+        if (!mountedRef.current) return
+        const current = error?.current
+        if (current !== null && current !== undefined && typeof current === 'object') {
+          upsertFollowup(current)
+          setFollowupNotice({ type: 'text', text: t('followups.noticeChanged') })
+        } else {
+          setFollowupNotice({ type: 'text', text: followupErrorText(t, error) })
+        }
+        refreshFollowupsNow()
+      }).then(() => {
+        followupBusyRef.current = false
+        endPendingAction()
+        if (!mountedRef.current) return
+        setFollowupBusyId(null)
+        setCancelConfirmId(null)
+      })
+    }
+
+    const renderFollowupCard = (row) => h(FollowupCard, {
+      key: row.id,
+      t,
+      row,
+      busy: followupBusyId !== null,
+      confirming: cancelConfirmId === row.id && row.status === 'waiting',
+      canNavigate: typeof services.uiWorkspace?.openSession === 'function',
+      onOpenSource: (target) => {
+        dropAutoOpen()
+        openKnownSession(target?.sourceSessionId)
+      },
+      onAskCancel: (target) => {
+        dropAutoOpen()
+        setCancelConfirmId(target.id)
+      },
+      onKeepWaiting: () => setCancelConfirmId(null),
+      onCancel: (target) => actFollowup(target, 'cancel'),
+      onRetry: (target) => actFollowup(target, 'retry'),
+      onReview: (target) => {
+        dropAutoOpen()
+        const targetId = reviewTargetId(target)
+        if (targetId !== null) openKnownSession(targetId)
+        else setFollowupNotice({ type: 'text', text: t('followups.noSessionToOpen') })
+      },
+      onDismiss: (target) => actFollowup(target, 'dismiss'),
+      onOpenSession: (target) => {
+        dropAutoOpen()
+        openKnownSession(target?.newSessionId)
+      },
+    })
 
     const renderCard = (model) => h(RecordCard, {
       key: model.id,
@@ -2332,10 +3643,16 @@ export function createClientPlugin(require) {
     }
 
     const chooseScope = (next) => {
+      dropAutoOpen()
       setScope(next)
-      setListScope(next === 'workspace' && workspaceFilter !== null
+      const nextScope = next === 'workspace' && workspaceFilter !== null
         ? { kind: 'workspace', workspaceId: workspaceFilter.workspaceId }
-        : { kind: 'all' })
+        : { kind: 'all' }
+      setListScope(nextScope)
+      setFollowupScope(nextScope)
+      setReadyNotice(null)
+      setFollowupNotice(null)
+      setCancelConfirmId(null)
     }
 
     const now = Date.now()
@@ -2350,47 +3667,187 @@ export function createClientPlugin(require) {
     const count = countText(core.countPending(items))
     const firstLoad = !allState.loaded
     const failure = allState.error
-    const empty = !firstLoad && failure === null && items.length === 0
+    const followupItems = filterFollowupsByScope(followupState.items, effectiveScope)
+    const activeFollowups = followupItems.filter(row => row !== null && row !== undefined
+      && (row.status === 'waiting' || row.status === 'firing' || row.status === 'failed'))
+    const recentFollowups = followupItems.filter(row => row !== null && row !== undefined
+      && (row.status === 'started' || row.status === 'cancelled'))
+    const followupPending = Math.max(
+      Number.isFinite(followupState.pending) ? Math.trunc(followupState.pending) : 0,
+      countFollowupPending(followupItems),
+    )
+    const followupClearable = Math.max(
+      Number.isFinite(followupState.clearable) ? Math.trunc(followupState.clearable) : 0,
+      countFollowupClearable(followupItems),
+    )
+    const countLabel = t(count.key, count.params)
+      + (followupPending > 0
+        ? ' \u00B7 ' + t(followupPending === 1 ? 'panel.followupOne' : 'panel.followupMany', { count: followupPending })
+        : '')
+    const canNavigate = typeof services.uiWorkspace?.openSession === 'function'
+    let latestStarted = null
+    for (const row of recentFollowups) {
+      if (row.status !== 'started' || typeof row.newSessionId !== 'string' || row.newSessionId.length === 0) continue
+      if (latestStarted === null) {
+        latestStarted = row
+        continue
+      }
+      const first = sourceTimestamp(row.promptAcceptedAt ?? row.updatedAt ?? row.createdAt)
+      const second = sourceTimestamp(latestStarted.promptAcceptedAt ?? latestStarted.updatedAt ?? latestStarted.createdAt)
+      if (first >= second) latestStarted = row
+    }
+    const showClear = finishedCount > 0 || followupClearable > 0
+    const empty = !firstLoad && failure === null
+      && items.length === 0
+      && activeFollowups.length === 0
+      && recentFollowups.length === 0
+      && !repeatingModel.show
+      && followupState.loaded
+      && followupState.error === null
+
+    const openReadyNotice = () => {
+      if (readyNotice === null || typeof readyNotice.sessionId !== 'string') return
+      dropAutoOpen()
+      const sessionId = readyNotice.sessionId
+      if (typeof services.uiWorkspace?.openSession === 'function') {
+        try {
+          services.uiWorkspace.openSession(sessionId)
+          setReadyNotice(null)
+          return
+        } catch {
+          // fall through to copy
+        }
+      }
+      copySessionFeedback(sessionId)
+    }
+
+    const followupNoticeNode = followupNotice === null
+      ? null
+      : followupNotice.type === 'hidden'
+        ? h('div', { className: 'dsm-page-notice dsm-fu-hidden-notice' },
+          h('span', { role: 'status' }, t('followups.noticeQueuedHidden', { workspace: followupNotice.workspace })),
+          h('span', { 'aria-hidden': 'true' }, ' \u00B7 '),
+          h('button', {
+            type: 'button',
+            className: 'dsm-link dsm-fu-viewall',
+            onClick: () => {
+              setFollowupNotice(null)
+              setReadyNotice(null)
+              chooseScope('all')
+            },
+          }, t('followups.viewAll')))
+        : h('p', { className: 'dsm-page-notice', role: 'status' },
+          followupNotice.type === 'queued'
+            ? followupNotice.text + (followupNotice.armed === true ? ' ' + t('followups.noticeQueuedArmed') : '')
+            : followupNotice.text)
 
     return h('div', { className: 'dsm-page' },
       h('div', { className: 'dsm-page-inner' },
         h('header', { className: 'dsm-page-head' },
-          h('h1', { className: 'dsm-page-title' }, t('panel.title')),
-          h('p', { className: 'dsm-page-count' }, t(count.key, count.params)),
-          h('div', { className: 'dsm-page-tools' },
-            finishedCount > 0
-              ? h('button', {
+          h('div', { className: 'dsm-page-head-row' },
+            h('div', { className: 'dsm-page-heading' },
+              h('h1', { className: 'dsm-page-title' }, t('panel.title')),
+              h('p', { className: 'dsm-page-count' }, countLabel)),
+            h('div', { className: 'dsm-page-tools' },
+              h('button', {
                 type: 'button',
-                className: 'dsm-page-clear',
-                disabled: clearing,
-                title: t('panel.clearHistory'),
-                onClick: () => setConfirmClear(true),
-              }, t('panel.clearHistory'))
-              : null,
-            workspaceFilter === null
-              ? null
-              : h('div', { className: 'dsm-scope', role: 'group', 'aria-label': t('panel.scope') },
-                h('button', {
+                className: 'dsm-btn dsm-btn-primary dsm-fu-new',
+                onClick: openFollowupDialog,
+              }, t('followups.queueNew')),
+              showClear
+                ? h('button', {
                   type: 'button',
-                  className: 'dsm-scope-btn' + (scope === 'all' ? ' dsm-scope-on' : ''),
-                  'aria-pressed': scope === 'all',
-                  onClick: () => chooseScope('all'),
-                }, t('panel.scopeAll')),
-                h('button', {
-                  type: 'button',
-                  className: 'dsm-scope-btn' + (scope === 'workspace' ? ' dsm-scope-on' : ''),
-                  'aria-pressed': scope === 'workspace',
-                  title: workspaceFilter.workspaceTitle,
-                  onClick: () => chooseScope('workspace'),
-                }, t('panel.scopeWorkspace')))),
-          notice !== null ? h('p', { className: 'dsm-page-notice', role: 'status' }, notice) : null),
+                  className: 'dsm-page-clear',
+                  disabled: clearing,
+                  title: t('panel.clearHistory'),
+                  onClick: () => setConfirmClearTracked(true),
+                }, t('panel.clearHistory'))
+                : null,
+              workspaceFilter === null
+                ? null
+                : h('div', { className: 'dsm-scope', role: 'group', 'aria-label': t('panel.scope') },
+                  h('button', {
+                    type: 'button',
+                    className: 'dsm-scope-btn' + (scope === 'all' ? ' dsm-scope-on' : ''),
+                    'aria-pressed': scope === 'all',
+                    onClick: () => chooseScope('all'),
+                  }, t('panel.scopeAll')),
+                  h('button', {
+                    type: 'button',
+                    className: 'dsm-scope-btn' + (scope === 'workspace' ? ' dsm-scope-on' : ''),
+                    'aria-pressed': scope === 'workspace',
+                    title: workspaceFilter.workspaceTitle,
+                    onClick: () => chooseScope('workspace'),
+                  }, t('panel.scopeWorkspace'))))),
+          notice !== null ? h('p', { className: 'dsm-page-notice', role: 'status' }, notice) : null,
+          followupNoticeNode),
         failure !== null
           ? h('p', { className: 'dsm-error dsm-page-error', role: 'alert' },
             errorText(t, failure),
             ' ',
             h('button', { type: 'button', className: 'dsm-link', onClick: () => { void loadAll() } }, t('panel.retry')))
           : null,
-        firstLoad
+        followupState.error !== null
+          ? h('p', { className: 'dsm-error dsm-fu-list-error', role: 'alert' },
+            followupErrorText(t, followupState.error),
+            ' ',
+            h('button', {
+              type: 'button',
+              className: 'dsm-link',
+              onClick: () => { void refreshFollowupsNow() },
+            }, t('followups.retryLoad')))
+          : null,
+        readyNotice !== null && typeof readyNotice.sessionId === 'string'
+          ? h('div', { className: 'dsm-fu-ready' },
+            h('span', null, t('followups.readyNotice') + ' \u00B7 '),
+            h('button', {
+              type: 'button',
+              className: 'dsm-link dsm-fu-ready-open',
+              onClick: openReadyNotice,
+            }, canNavigate ? t('followups.open') : t('followups.copySessionId')),
+            canNavigate
+              ? null
+              : h('code', { className: 'dsm-fu-sessionid' }, readyNotice.sessionId),
+            h('button', {
+              type: 'button',
+              className: 'dsm-icon-btn dsm-fu-ready-dismiss',
+              'aria-label': t('dialog.close'),
+              title: t('dialog.close'),
+              onClick: () => setReadyNotice(null),
+            }, h(CloseIcon)))
+          : null,
+        activeFollowups.length > 0
+          ? h('section', { className: 'dsm-group dsm-fu-section', 'aria-labelledby': followupHeadingId },
+            h('h2', { id: followupHeadingId, className: 'dsm-group-head' },
+              t('followups.section') + ' (' + String(activeFollowups.length) + ')'),
+            h('div', { className: 'dsm-cards' }, ...activeFollowups.map(renderFollowupCard)))
+          : null,
+        recentFollowups.length > 0
+          ? h('section', { className: 'dsm-group dsm-fu-recent' },
+            h('div', { className: 'dsm-fu-recent-head' },
+              h('button', {
+                type: 'button',
+                className: 'dsm-group-head dsm-group-toggle',
+                'aria-expanded': recentOpen,
+                onClick: () => setRecentOpen(current => !current),
+              },
+                h('span', { className: 'dsm-group-caret', 'aria-hidden': 'true' }, recentOpen ? '\u25BE' : '\u25B8'),
+                h('span', null, t('followups.recentTitle') + ' (' + String(recentFollowups.length) + ')')),
+              latestStarted === null
+                ? null
+                : h('button', {
+                  type: 'button',
+                  className: 'dsm-link dsm-fu-open-latest',
+                  onClick: () => {
+                    dropAutoOpen()
+                    openKnownSession(latestStarted.newSessionId)
+                  },
+                }, canNavigate ? t('followups.openLatest') : t('followups.copySessionId'))),
+            recentOpen
+              ? h('div', { className: 'dsm-cards' }, ...recentFollowups.map(renderFollowupCard))
+              : null)
+          : null,
+        firstLoad || (!followupState.loaded && followupState.error === null && items.length === 0 && !repeatingModel.show)
           ? h('div', { className: 'dsm-loading' },
             h('span', { className: 'dsm-spinner dsm-spinner-dark', 'aria-hidden': 'true' }),
             h('span', null, t('panel.loading')))
@@ -2426,6 +3883,15 @@ export function createClientPlugin(require) {
             onClose: closeEditor,
           })
           : null,
+        dialogOpen
+          ? h(FollowupDialog, {
+            t,
+            zone,
+            locale,
+            onClose: closeFollowupDialog,
+            onCreated: handleFollowupCreated,
+          })
+          : null,
         confirmClear
           ? h(ConfirmDialog, {
             t,
@@ -2436,7 +3902,7 @@ export function createClientPlugin(require) {
             busy: clearing,
             onConfirm: clearHistory,
             onCancel: () => {
-              if (!clearing) setConfirmClear(false)
+              if (!clearing) setConfirmClearTracked(false)
             },
           })
           : null))
@@ -2446,15 +3912,16 @@ export function createClientPlugin(require) {
 
   /** One attachment chip: thumbnail or file glyph, name, size, remove. */
   function AttachmentChip(props) {
-    const { t, name, bytes, image, src, onRemove } = props
+    const { t, name, bytes, image, src, warning, onRemove } = props
     const label = typeof name === 'string' && name.length > 0 ? name : t('attachments.file', { count: 1 })
-    return h('span', { className: 'dsm-attach' },
+    const warn = typeof warning === 'string' && warning.length > 0
+    return h('span', { className: 'dsm-attach' + (warn ? ' dsm-attach-failed' : '') },
       image === true && typeof src === 'string'
         ? h('img', { className: 'dsm-attach-thumb', src, alt: '', loading: 'lazy' })
         : h('span', { className: 'dsm-attach-icon', 'aria-hidden': 'true' }, h(FileGlyph)),
       h('span', { className: 'dsm-attach-body' },
         h('span', { className: 'dsm-attach-name', title: label }, label),
-        h('span', { className: 'dsm-attach-size' }, formatBytes(bytes))),
+        h('span', { className: 'dsm-attach-size' }, warn ? warning : formatBytes(bytes))),
       h('button', {
         type: 'button',
         className: 'dsm-attach-remove',
@@ -3198,6 +4665,1359 @@ export function createClientPlugin(require) {
       document.body)
   }
 
+  // ---------------------------------------------------------------- follow-up card
+
+  /**
+   * One follow-up row in the Scheduled tab: source → destination route,
+   * two-line preview, attachment count, status line and only the actions the
+   * Host-defined state permits.
+   */
+  function FollowupCard(props) {
+    const {
+      t, row, busy, confirming, canNavigate,
+      onOpenSource, onAskCancel, onKeepWaiting, onCancel, onRetry, onReview, onDismiss, onOpenSession,
+    } = props
+    const view = followupView(row)
+    const statusText = followupStatusText(t, row)
+    const title = followupSourceTitle(t, row)
+    const destination = followupDestinationTitle(t, row)
+    const preview = followupPreview(t, row)
+    const attachmentCount = followupAttachmentCount(row)
+    const sourceAction = view.actions.openSource && row?.status !== 'cancelled' && typeof onOpenSource === 'function'
+    const sourceNode = sourceAction
+      ? h('button', {
+        type: 'button',
+        className: 'dsm-fu-source-btn',
+        disabled: busy,
+        title: canNavigate === true ? t('followups.openSource') : t('followups.copySessionId'),
+        'aria-label': canNavigate === true
+          ? t('followups.openSourceAria', { title })
+          : t('followups.openSourceCopyAria', { title }),
+        onClick: () => onOpenSource(row),
+      }, title)
+      : h('span', { className: 'dsm-fu-source-name' }, title)
+
+    const actionNodes = []
+    if (row?.status === 'failed') {
+      if (view.actions.retry) {
+        actionNodes.push(h('button', {
+          key: 'retry',
+          type: 'button',
+          className: 'dsm-fu-action',
+          disabled: busy,
+          onClick: () => onRetry(row),
+        }, t('followups.retry')))
+      }
+      if (view.actions.review) {
+        actionNodes.push(h('button', {
+          key: 'review',
+          type: 'button',
+          className: 'dsm-fu-action',
+          disabled: busy,
+          onClick: () => onReview(row),
+        }, t('followups.review')))
+      }
+      if (view.actions.dismiss) {
+        actionNodes.push(h('button', {
+          key: 'dismiss',
+          type: 'button',
+          className: 'dsm-fu-action',
+          disabled: busy,
+          onClick: () => onDismiss(row),
+        }, t('followups.dismiss')))
+      }
+    } else if (row?.status === 'waiting') {
+      if (confirming === true) {
+        actionNodes.push(h('div', {
+          key: 'cancel-confirm',
+          className: 'dsm-fu-inline-confirm',
+          role: 'group',
+          'aria-label': t('followups.cancelConfirm'),
+        },
+          h('span', { className: 'dsm-fu-confirm-text' }, t('followups.cancelConfirm')),
+          h('button', {
+            type: 'button',
+            className: 'dsm-fu-action',
+            disabled: busy,
+            onClick: onKeepWaiting,
+          }, t('followups.keepWaiting')),
+          h('button', {
+            type: 'button',
+            className: 'dsm-fu-action dsm-fu-action-danger',
+            disabled: busy,
+            onClick: () => onCancel(row),
+          }, t('followups.cancelFollowup'))))
+      } else {
+        actionNodes.push(h('button', {
+          key: 'cancel',
+          type: 'button',
+          className: 'dsm-fu-action',
+          disabled: busy,
+          onClick: () => onAskCancel(row),
+        }, t('followups.cancel')))
+      }
+    } else if (row?.status === 'started' && view.actions.open) {
+      actionNodes.push(h('button', {
+        key: 'open',
+        type: 'button',
+        className: 'dsm-fu-action dsm-fu-action-open',
+        disabled: busy,
+        onClick: () => onOpenSession(row),
+      }, canNavigate === true ? t('followups.open') : t('followups.copySessionId')))
+    }
+
+    return h('article', {
+      className: 'dsm-fu-card dsm-fu-card-' + String(row?.status ?? 'unknown')
+        + (view.kind === 'recent' ? ' dsm-fu-card-recent' : '')
+        + (view.tone === 'error' ? ' dsm-fu-card-failed' : ''),
+      'data-followup-id': typeof row?.id === 'string' ? row.id : undefined,
+    },
+      h('p', { className: 'dsm-fu-route' },
+        h('span', null, t('followups.afterPrefix')),
+        sourceNode,
+        h('span', null, t('followups.afterSuffix')),
+        h('span', { className: 'dsm-fu-dest' }, destination)),
+      h('p', { className: 'dsm-fu-preview' }, preview),
+      attachmentCount > 0
+        ? h('p', { className: 'dsm-fu-meta' },
+          h('span', { className: 'dsm-fu-attach-count' },
+            h(PaperclipGlyph),
+            h('span', null, attachmentCountText(t, attachmentCount))))
+        : null,
+      h('div', { className: 'dsm-fu-foot' },
+        h('p', { className: 'dsm-fu-status dsm-fu-status-' + view.tone }, statusText),
+        actionNodes.length > 0
+          ? h('div', { className: 'dsm-fu-actions' }, ...actionNodes)
+          : null),
+      canNavigate !== true && row?.status === 'started' && view.actions.open
+        ? h('code', { className: 'dsm-fu-sessionid' }, row.newSessionId)
+        : null)
+  }
+
+  // ---------------------------------------------------------------- follow-up dialog
+
+  /**
+   * Queue a new session after one source session finishes.
+   *
+   * The dialog owns its full draft: source selection (preselected only through a
+   * validated current nonblank root, otherwise an unselected picker), message
+   * and staged attachments, destination workspace override, timing hint and
+   * draft UUID. Draft state survives source/destination changes and failed
+   * saves; retries of an unchanged draft reuse the same UUID.
+   */
+  function FollowupDialog(props) {
+    const { t, zone, locale, onClose, onCreated } = props
+    const titleId = useId()
+    const pickerId = useId()
+    const optionBaseId = useId()
+    const messageId = useId()
+    const destSelectId = useId()
+    const idInputId = useId()
+    const tabLatestId = useId()
+    const tabIdId = useId()
+    const tabPanelId = useId()
+
+    const panelRef = useRef(null)
+    const pickerRef = useRef(null)
+    const listboxRef = useRef(null)
+    const textRef = useRef(null)
+    const fileInputRef = useRef(null)
+    const idInputRef = useRef(null)
+    const changeButtonRef = useRef(null)
+    const chooseButtonRef = useRef(null)
+    const restoreRef = useRef(null)
+    const aliveRef = useRef(true)
+    const submittingRef = useRef(false)
+    const dirtyRef = useRef(false)
+    const draftIdRef = useRef(null)
+    const selectedIdRef = useRef(null)
+    const initialCandidateRef = useRef(undefined)
+    if (initialCandidateRef.current === undefined) {
+      let byId = null
+      try {
+        byId = services.sessions?.list?.getSnapshot?.()?.byId ?? null
+      } catch {
+        byId = null
+      }
+      initialCandidateRef.current = pickPreselectedSession(byId)
+    }
+    const initialCandidate = initialCandidateRef.current
+
+    const listSeqRef = useRef(0)
+    const listAbortRef = useRef(null)
+    const lookupSeqRef = useRef(0)
+    const lookupAbortRef = useRef(null)
+    const timingSeqRef = useRef(0)
+    const cancelledUploadsRef = useRef(new Set())
+    const focusDoneRef = useRef(false)
+    const pickerFocusPendingRef = useRef(initialCandidate === null)
+    const wantMessageFocusRef = useRef(false)
+    const returnFocusToChangeRef = useRef(false)
+
+    const [initializing, setInitializing] = useState(initialCandidate !== null)
+    const [selected, setSelected] = useState(null)
+    const [selectedTiming, setSelectedTiming] = useState('unknown')
+    const [pickerOpen, setPickerOpen] = useState(initialCandidate === null)
+    const [pickerMode, setPickerMode] = useState('latest')
+    const [filterQuery, setFilterQuery] = useState('')
+    const [activeIndex, setActiveIndex] = useState(0)
+    const [idQuery, setIdQuery] = useState('')
+    const [idLookup, setIdLookup] = useState({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+    const [sourceData, setSourceData] = useState({
+      loaded: false,
+      loading: true,
+      error: null,
+      items: [],
+      workspaces: [],
+      now: Date.now(),
+      totalEligible: 0,
+    })
+    const [destOverride, setDestOverride] = useState(null)
+    const [text, setText] = useState('')
+    const [images, setImages] = useState([])
+    const [files, setFiles] = useState([])
+    const [uploads, setUploads] = useState([])
+    const [imageLimitHit, setImageLimitHit] = useState(false)
+    const [dropping, setDropping] = useState(false)
+    const [submitting, setSubmitting] = useState(false)
+    const [failure, setFailure] = useState(null)
+    const [confirmDiscard, setConfirmDiscard] = useState(false)
+
+    selectedIdRef.current = selected !== null && typeof selected.id === 'string' ? selected.id : null
+    dirtyRef.current = text.length > 0 || images.length > 0 || files.length > 0 || uploads.length > 0
+
+    const invalidateDraftId = () => {
+      draftIdRef.current = null
+    }
+
+    const abortList = () => {
+      listSeqRef.current += 1
+      try {
+        listAbortRef.current?.abort?.()
+      } catch {
+        // already finished
+      }
+      listAbortRef.current = null
+    }
+
+    const abortLookup = () => {
+      lookupSeqRef.current += 1
+      try {
+        lookupAbortRef.current?.abort?.()
+      } catch {
+        // already finished
+      }
+      lookupAbortRef.current = null
+    }
+
+    const refreshSources = () => {
+      abortList()
+      const seq = listSeqRef.current
+      let signal
+      try {
+        if (typeof AbortController === 'function') {
+          const controller = new AbortController()
+          listAbortRef.current = controller
+          signal = controller.signal
+        }
+      } catch {
+        signal = undefined
+      }
+      setSourceData(current => ({ ...current, loading: true, error: null }))
+      requestJson(followupSourcesUrl(), { method: 'GET', ...(signal === undefined ? {} : { signal }) }).then((value) => {
+        if (!aliveRef.current || seq !== listSeqRef.current) return
+        if (value?.available === false) {
+          setSourceData(current => ({
+            ...current,
+            loaded: true,
+            loading: false,
+            error: Object.assign(new Error(typeof value.reason === 'string' ? value.reason : 'unavailable'), { code: 'followups-unavailable' }),
+          }))
+          return
+        }
+        const items = Array.isArray(value?.items)
+          ? value.items.filter(row => row !== null && row !== undefined && typeof row === 'object' && typeof row.id === 'string' && row.id.length > 0)
+          : []
+        const workspaces = Array.isArray(value?.workspaces)
+          ? value.workspaces.filter(ws => ws !== null && ws !== undefined && typeof ws.id === 'string' && ws.id.length > 0)
+          : []
+        setSourceData({
+          loaded: true,
+          loading: false,
+          error: null,
+          items,
+          workspaces,
+          now: Number.isFinite(value?.now) ? value.now : Date.now(),
+          totalEligible: Number.isFinite(value?.totalEligible) ? value.totalEligible : items.length,
+        })
+      }, (error) => {
+        if (!aliveRef.current || seq !== listSeqRef.current) return
+        if (error?.name === 'AbortError' || error?.code === 'aborted') return
+        setSourceData(current => ({ ...current, loaded: true, loading: false, error }))
+      })
+    }
+
+    const runIdLookup = (rawValue) => {
+      const trimmed = String(rawValue ?? '').trim()
+      abortLookup()
+      const seq = lookupSeqRef.current
+      if (trimmed.length === 0) {
+        setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+        return
+      }
+      setIdLookup({ status: 'loading', query: trimmed, row: null, timing: 'unknown', errorKey: null })
+      let signal
+      try {
+        if (typeof AbortController === 'function') {
+          const controller = new AbortController()
+          lookupAbortRef.current = controller
+          signal = controller.signal
+        }
+      } catch {
+        signal = undefined
+      }
+      requestJson(followupSourcesUrl(trimmed), { method: 'GET', ...(signal === undefined ? {} : { signal }) }).then((value) => {
+        if (!aliveRef.current || seq !== lookupSeqRef.current) return
+        adoptLookupContext(value)
+        const row = normalizeSourceRow(value?.selected)
+        if (row === null) {
+          setIdLookup({
+            status: 'invalid',
+            query: trimmed,
+            row: null,
+            timing: 'unknown',
+            errorKey: sourceLookupErrorKey('invalid-session'),
+          })
+          return
+        }
+        setIdLookup({
+          status: 'valid',
+          query: trimmed,
+          row,
+          timing: normalizeTiming(value?.timing),
+          errorKey: null,
+        })
+      }, (error) => {
+        if (!aliveRef.current || seq !== lookupSeqRef.current) return
+        if (error?.name === 'AbortError' || error?.code === 'aborted') return
+        const code = typeof error?.code === 'string' ? error.code : ''
+        if (Object.prototype.hasOwnProperty.call(FOLLOWUP_SOURCE_ERROR_KEYS, code)) {
+          setIdLookup({
+            status: 'invalid',
+            query: trimmed,
+            row: null,
+            timing: 'unknown',
+            errorKey: sourceLookupErrorKey(code),
+          })
+        } else if (code === 'followups-unavailable') {
+          setIdLookup({
+            status: 'error',
+            query: trimmed,
+            row: null,
+            timing: 'unknown',
+            errorKey: 'followups.error.unavailable',
+          })
+        } else {
+          setIdLookup({
+            status: 'error',
+            query: trimmed,
+            row: null,
+            timing: 'unknown',
+            errorKey: 'followups.sourceError.generic',
+          })
+        }
+      })
+    }
+
+    const refreshSelectedTiming = (id) => {
+      timingSeqRef.current += 1
+      const seq = timingSeqRef.current
+      requestJson(followupSourcesUrl(id), { method: 'GET' }).then((value) => {
+        if (!aliveRef.current || seq !== timingSeqRef.current) return
+        if (selectedIdRef.current !== id) return
+        adoptLookupContext(value)
+        setSelectedTiming(normalizeTiming(value?.timing))
+      }, () => {
+        if (!aliveRef.current || seq !== timingSeqRef.current) return
+        if (selectedIdRef.current !== id) return
+        setSelectedTiming('unknown')
+      })
+    }
+
+    /**
+     * A source lookup returns the same envelope as the list. If the list request
+     * failed (or has not answered yet), borrow its workspaces — and rows when
+     * there were none — so an independent ID lookup stays fully usable.
+     */
+    const adoptLookupContext = (value) => {
+      const workspaces = Array.isArray(value?.workspaces)
+        ? value.workspaces.filter(workspace => workspace !== null && workspace !== undefined
+          && typeof workspace.id === 'string' && workspace.id.length > 0)
+        : []
+      const items = Array.isArray(value?.items)
+        ? value.items.filter(row => row !== null && row !== undefined && typeof row === 'object'
+          && typeof row.id === 'string' && row.id.length > 0)
+        : []
+      setSourceData((current) => {
+        let next = current
+        if (workspaces.length > 0 && current.workspaces.length === 0) {
+          next = { ...next, workspaces }
+        }
+        if (items.length > 0 && current.items.length === 0 && (current.error !== null || !current.loaded)) {
+          next = {
+            ...next,
+            items,
+            loaded: true,
+            loading: false,
+            error: null,
+            now: Number.isFinite(value?.now) ? value.now : next.now,
+            totalEligible: Number.isFinite(value?.totalEligible) ? value.totalEligible : items.length,
+          }
+        }
+        return next === current ? current : next
+      })
+    }
+
+    const selectSource = (row, timing, fromLatest) => {
+      const normalized = normalizeSourceRow(row)
+      if (normalized === null) return
+      abortLookup()
+      timingSeqRef.current += 1
+      if (selectedIdRef.current !== normalized.id) invalidateDraftId()
+      setFailure(null)
+      selectedIdRef.current = normalized.id
+      setSelected(normalized)
+      setSelectedTiming(normalizeTiming(timing))
+      setPickerOpen(false)
+      setInitializing(false)
+      setPickerMode('latest')
+      setFilterQuery('')
+      setActiveIndex(0)
+      setIdQuery('')
+      setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+      wantMessageFocusRef.current = true
+      if (fromLatest === true) refreshSelectedTiming(normalized.id)
+    }
+
+    const openPicker = () => {
+      abortLookup()
+      setPickerMode('latest')
+      setFilterQuery('')
+      setActiveIndex(0)
+      setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+      pickerFocusPendingRef.current = true
+      setPickerOpen(true)
+    }
+
+    const cancelChange = () => {
+      abortLookup()
+      timingSeqRef.current += 1
+      setPickerMode('latest')
+      setFilterQuery('')
+      setActiveIndex(0)
+      setIdQuery('')
+      setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+      returnFocusToChangeRef.current = true
+      setPickerOpen(false)
+    }
+
+    const requestClose = () => {
+      if (submittingRef.current) return
+      if (dirtyRef.current) {
+        setConfirmDiscard(true)
+        return
+      }
+      if (typeof onClose === 'function') onClose()
+    }
+
+    useEffect(() => {
+      aliveRef.current = true
+      restoreRef.current = typeof document === 'undefined' ? null : document.activeElement
+      const initialPanel = panelRef.current
+      if (initialPanel !== null && initialPanel !== undefined && typeof initialPanel.focus === 'function') {
+        try {
+          initialPanel.focus()
+        } catch {
+          // focus is best effort
+        }
+      }
+      const candidate = initialCandidate
+      if (candidate !== null) {
+        abortLookup()
+        const seq = lookupSeqRef.current
+        let signal
+        try {
+          if (typeof AbortController === 'function') {
+            const controller = new AbortController()
+            lookupAbortRef.current = controller
+            signal = controller.signal
+          }
+        } catch {
+          signal = undefined
+        }
+        requestJson(followupSourcesUrl(candidate), { method: 'GET', ...(signal === undefined ? {} : { signal }) }).then((value) => {
+          if (!aliveRef.current || seq !== lookupSeqRef.current) return
+          adoptLookupContext(value)
+          const row = normalizeSourceRow(value?.selected)
+          if (row !== null && row.blank !== true) {
+            selectedIdRef.current = row.id
+            setSelected(row)
+            setSelectedTiming(normalizeTiming(value?.timing))
+            setPickerOpen(false)
+            wantMessageFocusRef.current = true
+          } else {
+            setSelected(null)
+            setSelectedTiming('unknown')
+            pickerFocusPendingRef.current = true
+            setPickerOpen(true)
+          }
+          setInitializing(false)
+        }, (error) => {
+          if (!aliveRef.current || seq !== lookupSeqRef.current) return
+          if (error?.name === 'AbortError' || error?.code === 'aborted') return
+          setSelected(null)
+          setSelectedTiming('unknown')
+          pickerFocusPendingRef.current = true
+          setPickerOpen(true)
+          setInitializing(false)
+        })
+      }
+      refreshSources()
+      return () => {
+        aliveRef.current = false
+        abortList()
+        abortLookup()
+        timingSeqRef.current += 1
+        const opener = restoreRef.current
+        if (opener !== null && opener !== undefined && opener.isConnected !== false && typeof opener.focus === 'function') {
+          try {
+            opener.focus()
+          } catch {
+            // the opener left the document
+          }
+        }
+      }
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [])
+
+    useEffect(() => {
+      if (initializing) return
+      if (pickerOpen) {
+        if (pickerFocusPendingRef.current) {
+          pickerFocusPendingRef.current = false
+          const node = pickerRef.current
+          if (node !== null && node !== undefined && typeof node.focus === 'function') {
+            try {
+              node.focus()
+            } catch {
+              // focus is best effort
+            }
+          }
+        }
+        return
+      }
+      if (returnFocusToChangeRef.current) {
+        returnFocusToChangeRef.current = false
+        const target = selected !== null ? changeButtonRef.current : chooseButtonRef.current
+        if (target !== null && target !== undefined && typeof target.focus === 'function') {
+          try {
+            target.focus()
+          } catch {
+            // focus is best effort
+          }
+        }
+        return
+      }
+      if (wantMessageFocusRef.current) {
+        wantMessageFocusRef.current = false
+        focusDoneRef.current = true
+        const node = selected !== null ? textRef.current : null
+        if (node !== null && node !== undefined && typeof node.focus === 'function') {
+          try {
+            node.focus()
+          } catch {
+            // focus is best effort
+          }
+        }
+      } else if (!focusDoneRef.current) {
+        focusDoneRef.current = true
+        const node = selected !== null ? textRef.current : panelRef.current
+        if (node !== null && node !== undefined && typeof node.focus === 'function') {
+          try {
+            node.focus()
+          } catch {
+            // focus is best effort
+          }
+        }
+      }
+    }, [initializing, pickerOpen, selected !== null])
+
+    useEffect(() => {
+      const node = textRef.current
+      if (node === null || node === undefined || node.style === undefined || node.style === null) return
+      node.style.height = 'auto'
+      const raw = Number(node.scrollHeight)
+      if (!Number.isFinite(raw)) return
+      const limit = typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
+        ? Math.max(96, Math.min(200, Math.round(window.innerHeight * 0.35)))
+        : 180
+      node.style.height = String(Math.min(Math.max(raw, 80), limit)) + 'px'
+    }, [text])
+
+    const startUpload = (file) => {
+      if (!aliveRef.current || submittingRef.current) return
+      const localId = nextLocalId()
+      const name = typeof file?.name === 'string' && file.name.length > 0 ? file.name : 'file'
+      const bytes = Number.isFinite(file?.size) ? file.size : 0
+      setUploads(current => [...current, { localId, name, bytes, progress: 0, state: 'uploading', file }])
+      uploadFile(file, (fraction) => {
+        if (!aliveRef.current) return
+        setUploads(current => current.map(item => (item.localId === localId ? { ...item, progress: fraction } : item)))
+      }).then((value) => {
+        if (!aliveRef.current || cancelledUploadsRef.current.has(localId)) return
+        if (typeof value?.fileId !== 'string' || value.fileId.length === 0) {
+          setUploads(current => current.map(item => (item.localId === localId ? { ...item, state: 'failed' } : item)))
+          return
+        }
+        const uploaded = {
+          fileId: value.fileId,
+          name: typeof value.name === 'string' && value.name.length > 0 ? value.name : name,
+          bytes: Number.isFinite(value.bytes) ? value.bytes : bytes,
+        }
+        setUploads(current => current.filter(item => item.localId !== localId))
+        setFiles(current => (current.some(existing => existing.fileId === uploaded.fileId) ? current : [...current, uploaded]))
+        invalidateDraftId()
+        setFailure(null)
+      }, () => {
+        if (!aliveRef.current || cancelledUploadsRef.current.has(localId)) return
+        setUploads(current => current.map(item => (item.localId === localId ? { ...item, state: 'failed' } : item)))
+      })
+    }
+
+    const acceptFiles = async (fileList) => {
+      const list = [...(fileList ?? [])]
+      const maxImages = Number.isFinite(core.MAX_IMAGES) ? core.MAX_IMAGES : 10
+      let count = images.length
+      let hitLimit = false
+      for (const file of list) {
+        if (file === null || file === undefined) continue
+        const isImage = typeof file.type === 'string' && file.type.startsWith('image/')
+        if (!isImage) {
+          startUpload(file)
+          continue
+        }
+        if (count >= maxImages) {
+          hitLimit = true
+          continue
+        }
+        let dataUrl = null
+        try {
+          dataUrl = await readAsDataUrl(file)
+        } catch {
+          dataUrl = null
+        }
+        if (!aliveRef.current) return
+        if (typeof dataUrl !== 'string') continue
+        const comma = dataUrl.indexOf(',')
+        if (comma < 0) continue
+        count += 1
+        const image = {
+          localId: nextLocalId(),
+          mediaType: typeof file.type === 'string' && file.type.length > 0 ? file.type : 'image/png',
+          data: dataUrl.slice(comma + 1),
+          preview: dataUrl,
+          name: typeof file.name === 'string' ? file.name : '',
+          bytes: Number.isFinite(file.size) ? file.size : 0,
+        }
+        setImages(current => [...current, image])
+        invalidateDraftId()
+        setFailure(null)
+      }
+      if (hitLimit) setImageLimitHit(true)
+    }
+
+    const removeImage = (localId) => {
+      setImages(current => current.filter(image => image.localId !== localId))
+      invalidateDraftId()
+      setFailure(null)
+    }
+
+    const removeFile = (fileId) => {
+      setFiles(current => current.filter(file => file.fileId !== fileId))
+      invalidateDraftId()
+      setFailure(null)
+    }
+
+    const removeUpload = (localId) => {
+      cancelledUploadsRef.current.add(localId)
+      setUploads(current => current.filter(item => item.localId !== localId))
+      invalidateDraftId()
+      setFailure(null)
+    }
+
+    const retryUpload = (item) => {
+      removeUpload(item.localId)
+      if (item?.file !== undefined && item?.file !== null) startUpload(item.file)
+    }
+
+    const submitState = followupSubmitState({
+      initializing,
+      pickerOpen,
+      selected,
+      workspaces: sourceData.workspaces,
+      destOverride,
+      text,
+      images,
+      files,
+      uploads,
+    })
+    const destWorkspace = submitState.destWorkspaceId === null
+      ? null
+      : findWorkspaceById(sourceData.workspaces, submitState.destWorkspaceId)
+    const canSubmit = submitState.canSubmit && submitting !== true
+
+    const submit = () => {
+      if (submittingRef.current) return
+      if (!submitState.canSubmit || selected === null || typeof selected.id !== 'string') return
+      const targetWorkspaceId = submitState.destWorkspaceId
+      if (typeof targetWorkspaceId !== 'string' || targetWorkspaceId.length === 0) return
+      let draftId = draftIdRef.current
+      if (draftId === null) {
+        draftId = mintDraftId()
+        draftIdRef.current = draftId
+      }
+      submittingRef.current = true
+      setSubmitting(true)
+      setFailure(null)
+      const payload = followupCreatePayload({
+        id: draftId,
+        sourceSessionId: selected.id,
+        targetWorkspaceId,
+        text,
+        images,
+        files,
+        timeZone: zone,
+      })
+      postJson(API + '/followups/create', payload).then((value) => {
+        if (!aliveRef.current) return
+        submittingRef.current = false
+        setSubmitting(false)
+        const workspace = destWorkspace
+        const info = workspace === null
+          ? { workspaceId: targetWorkspaceId, workspaceTitle: '', workspacePath: '' }
+          : {
+            workspaceId: workspace.id,
+            workspaceTitle: workspaceDisplayOf(workspace).title,
+            workspacePath: typeof workspace.path === 'string' ? workspace.path : '',
+          }
+        if (typeof onCreated === 'function') onCreated(value?.followup, info)
+      }, (error) => {
+        if (!aliveRef.current) return
+        submittingRef.current = false
+        setSubmitting(false)
+        if (error?.code === 'unknown-file' || error?.code === 'unknown-receipt') {
+          setFiles(current => current.map(file => ({ ...file, expired: true })))
+        }
+        setFailure(error)
+      })
+    }
+
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        if (confirmDiscard) {
+          setConfirmDiscard(false)
+          return
+        }
+        if (submittingRef.current) return
+        if (pickerOpen) {
+          cancelChange()
+          return
+        }
+        requestClose()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const node = panelRef.current
+      if (node === null || node === undefined || typeof node.querySelectorAll !== 'function') return
+      const focusable = [...node.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+        .filter(element => element !== null && element !== undefined && !String(element.className ?? '').includes('dsm-file-input'))
+      if (focusable.length === 0) return
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      const active = typeof document === 'undefined' ? null : document.activeElement
+      if (event.shiftKey && active === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+
+    const eventHasFiles = (event) => {
+      const transfer = event?.dataTransfer ?? event?.clipboardData
+      if (transfer === null || transfer === undefined) return false
+      if (transfer.files !== undefined && transfer.files !== null && transfer.files.length > 0) return true
+      const types = transfer.types
+      if (types === undefined || types === null) return false
+      if (typeof types.includes === 'function') return types.includes('Files')
+      try {
+        return Array.from(types).includes('Files')
+      } catch {
+        return false
+      }
+    }
+
+    const model = sourceListModel(sourceData.items, filterQuery)
+    const listRows = model.rows
+    const activeRow = listRows.length === 0 ? -1 : Math.min(Math.max(activeIndex, 0), listRows.length - 1)
+    const optionIdOf = index => optionBaseId + '-option-' + String(index)
+    const duplicateCounts = sourceDuplicateTitles(sortSourceRows(sourceData.items))
+    const nowMs = Date.now()
+    const idTrimmed = idQuery.trim()
+    const currentLookup = idTrimmed.length === 0
+      ? { status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null }
+      : (idLookup.query === idTrimmed
+        ? idLookup
+        : { status: 'loading', query: idTrimmed, row: null, timing: 'unknown', errorKey: null })
+
+    const selectLatest = (row) => {
+      selectSource(row, 'unknown', true)
+    }
+
+    const selectPreview = (lookup) => {
+      if (lookup === null || lookup === undefined || lookup.status !== 'valid') return
+      if (lookup.query !== idTrimmed) return
+      selectSource(lookup.row, lookup.timing, false)
+    }
+
+    const onPickerKeyDown = (event) => {
+      if (pickerMode !== 'latest') return
+      const target = event.target
+      const tag = typeof target?.tagName === 'string' ? target.tagName.toUpperCase() : ''
+      if (event.key === 'ArrowDown') {
+        if (tag === 'INPUT') {
+          event.preventDefault()
+          const node = listboxRef.current
+          if (node !== null && node !== undefined && typeof node.focus === 'function') node.focus()
+          if (listRows.length > 0 && activeRow < 0) setActiveIndex(0)
+          return
+        }
+        if (listRows.length === 0) return
+        event.preventDefault()
+        setActiveIndex((activeRow + 1) % listRows.length)
+        return
+      }
+      if (event.key === 'ArrowUp') {
+        if (tag === 'INPUT') return
+        if (listRows.length === 0) return
+        event.preventDefault()
+        setActiveIndex((activeRow - 1 + listRows.length) % listRows.length)
+        return
+      }
+      if (event.key === 'Home' && tag !== 'INPUT') {
+        if (listRows.length === 0) return
+        event.preventDefault()
+        setActiveIndex(0)
+        return
+      }
+      if (event.key === 'End' && tag !== 'INPUT') {
+        if (listRows.length === 0) return
+        event.preventDefault()
+        setActiveIndex(listRows.length - 1)
+        return
+      }
+      if (event.key === 'Enter') {
+        if (tag === 'BUTTON' || tag === 'A') return
+        if (listRows.length === 0) return
+        if (tag === 'INPUT' || tag === 'TEXTAREA') {
+          event.preventDefault()
+          selectLatest(listRows[activeRow >= 0 ? activeRow : 0])
+          return
+        }
+        // The listbox or focused picker container handles Enter directly.
+        if (tag === '' || tag === 'DIV') {
+          event.preventDefault()
+          selectLatest(listRows[activeRow >= 0 ? activeRow : 0])
+        }
+      }
+    }
+
+    const changeMode = (mode) => {
+      if (mode === pickerMode) return
+      abortLookup()
+      setPickerMode(mode)
+      setActiveIndex(0)
+      if (mode === 'id') {
+        setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+        if (idQuery.trim().length > 0) runIdLookup(idQuery)
+      } else {
+        setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+      }
+    }
+
+    const renderLatest = () => {
+      if ((!sourceData.loaded || (sourceData.loading && sourceData.items.length === 0)) && sourceData.error === null) {
+        return h('div', { className: 'dsm-fu-state' },
+          h('span', { className: 'dsm-spinner dsm-spinner-dark', 'aria-hidden': 'true' }),
+          h('span', null, t('followups.sessionsLoading')))
+      }
+      const parts = []
+      if (sourceData.error !== null) {
+        const loadErrorText = sourceData.error?.code === 'followups-unavailable'
+          ? followupErrorText(t, sourceData.error)
+          : t('followups.sessionsError')
+        parts.push(h('div', { key: 'load-error', className: 'dsm-fu-state dsm-fu-state-error', role: 'alert' },
+          h('span', null, loadErrorText),
+          h('span', { 'aria-hidden': 'true' }, ' · '),
+          h('button', {
+            type: 'button',
+            className: 'dsm-link',
+            disabled: submitting,
+            onClick: refreshSources,
+          }, t('followups.retryLoad'))))
+      }
+      // The filter stays mounted while its query has no matches so the user
+      // can revise or clear it; only a successful answer can show no-match.
+      if (model.needsFilter && sourceData.loaded && !(sourceData.error !== null && sourceData.items.length === 0)) {
+        parts.push(h('input', {
+          key: 'filter',
+          className: 'dsm-input dsm-fu-filter',
+          type: 'search',
+          value: filterQuery,
+          'aria-label': t('followups.filterLabel'),
+          placeholder: t('followups.filterPlaceholder'),
+          autoComplete: 'off',
+          spellCheck: false,
+          disabled: submitting,
+          onChange: (event) => {
+            setFilterQuery(event.target.value)
+            setActiveIndex(0)
+          },
+        }))
+      }
+      // A failed load is never reported as an empty list.
+      if (sourceData.error === null && listRows.length === 0) {
+        if (model.totalNonblank === 0) {
+          parts.push(h('p', { key: 'empty', className: 'dsm-fu-state' }, t('followups.noSessions')))
+        } else {
+          parts.push(h('p', { key: 'nomatch', className: 'dsm-fu-state' }, t('followups.noMatches')))
+        }
+        return h(React.Fragment, null, ...parts)
+      }
+      if (listRows.length > 0) {
+        parts.push(h('div', {
+          key: 'list',
+          ref: listboxRef,
+          className: 'dsm-fu-listbox',
+          role: 'listbox',
+          tabIndex: 0,
+          'aria-label': t('followups.pickerLabel'),
+          'aria-activedescendant': activeRow >= 0 ? optionIdOf(activeRow) : undefined,
+        }, listRows.map((row, index) => {
+          const optionTitle = sourceTitleOf(t, row)
+          const metaParts = [sourceWorkspaceLine(t, row, sourceData.workspaces), relativeTimeText(t, row.updatedAt, nowMs, locale)]
+          if (sourceNeedsShortId(row, duplicateCounts)) metaParts.push(typeof row.shortId === 'string' && row.shortId.length > 0 ? row.shortId : String(row.id).slice(0, 8))
+          const meta = metaParts.filter(part => typeof part === 'string' && part.length > 0).join(' · ')
+          const selectedOption = selected !== null && selected.id === row.id
+          return h('div', {
+            key: row.id,
+            id: optionIdOf(index),
+            role: 'option',
+            'aria-selected': selectedOption ? 'true' : 'false',
+            className: 'dsm-fu-option'
+              + (index === activeRow ? ' dsm-fu-option-active' : '')
+              + (selectedOption ? ' dsm-fu-option-selected' : ''),
+            onMouseEnter: () => setActiveIndex(index),
+            onMouseDown: (event) => event.preventDefault(),
+            onClick: () => selectLatest(row),
+          },
+            h('span', { className: 'dsm-fu-option-main' },
+              h('span', { className: 'dsm-fu-option-title' }, optionTitle),
+              meta.length > 0 ? h('span', { className: 'dsm-fu-option-meta' }, meta) : null),
+            selectedOption ? h('span', { className: 'dsm-fu-option-check', 'aria-hidden': 'true' }, '✓') : null)
+        })))
+      }
+      return h(React.Fragment, null, ...parts)
+    }
+
+    const renderIdLookup = () => {
+      const lookup = currentLookup
+      const nodes = [
+        h('label', { key: 'label', htmlFor: idInputId, className: 'dsm-label' }, t('followups.idLabel')),
+        h('input', {
+          key: 'input',
+          id: idInputId,
+          ref: idInputRef,
+          className: 'dsm-input dsm-fu-input',
+          type: 'text',
+          value: idQuery,
+          placeholder: t('followups.idPlaceholder'),
+          autoComplete: 'off',
+          spellCheck: false,
+          disabled: submitting,
+          onChange: (event) => {
+            const value = event.target.value
+            setIdQuery(value)
+            runIdLookup(value)
+          },
+          onKeyDown: (event) => {
+            if (event.key !== 'Enter') return
+            event.preventDefault()
+            const trimmed = idQuery.trim()
+            if (lookup.status === 'valid') selectPreview(lookup)
+            else if (lookup.status === 'error' || lookup.status === 'invalid') runIdLookup(trimmed)
+          },
+        }),
+      ]
+      if (lookup.status === 'idle') {
+        nodes.push(h('p', { key: 'hint', className: 'dsm-fu-hint' }, t('followups.idEmptyHint')))
+      } else if (lookup.status === 'loading') {
+        nodes.push(h('div', { key: 'loading', className: 'dsm-fu-state' },
+          h('span', { className: 'dsm-spinner dsm-spinner-dark', 'aria-hidden': 'true' }),
+          h('span', null, t('followups.idLoading'))))
+      } else if (lookup.status === 'invalid' || lookup.status === 'error') {
+        nodes.push(h('div', { key: 'error', className: 'dsm-fu-state dsm-fu-state-error', role: 'alert' },
+          h('span', null, t(lookup.errorKey ?? 'followups.sourceError.generic')),
+          lookup.status === 'error'
+            ? h(React.Fragment, null,
+              h('span', { 'aria-hidden': 'true' }, ' · '),
+              h('button', {
+                type: 'button',
+                className: 'dsm-link',
+                disabled: submitting,
+                onClick: () => runIdLookup(idQuery),
+              }, t('followups.retryLoad')))
+            : null))
+      } else if (lookup.status === 'valid' && lookup.row !== null) {
+        const row = lookup.row
+        const metaParts = [sourceWorkspaceLine(t, row, sourceData.workspaces)]
+        const shortId = typeof row.shortId === 'string' && row.shortId.length > 0 ? row.shortId : String(row.id).slice(0, 8)
+        metaParts.push(shortId)
+        nodes.push(h('div', { key: 'preview', className: 'dsm-fu-preview-card' },
+          h('div', { className: 'dsm-fu-preview-main' },
+            h('div', { className: 'dsm-fu-option-title' },
+              sourceTitleOf(t, row),
+              row.blank === true ? h('span', { className: 'dsm-fu-badge' }, t('followups.blankSession')) : null),
+            h('div', { className: 'dsm-fu-option-meta' }, metaParts.filter(Boolean).join(' · ')),
+            h('p', { className: 'dsm-fu-timing' }, t(timingHintKey(lookup.timing)))),
+          h('button', {
+            type: 'button',
+            className: 'dsm-fu-action dsm-fu-action-use',
+            disabled: submitting,
+            onClick: () => selectPreview(lookup),
+          }, t('followups.idUse'))))
+      }
+      return h(React.Fragment, null, ...nodes)
+    }
+
+    const renderPicker = () => {
+      const latestSelected = pickerMode === 'latest'
+      return h('div', {
+        ref: pickerRef,
+        className: 'dsm-fu-picker',
+        role: 'group',
+        'aria-label': t('followups.pickerLabel'),
+        tabIndex: -1,
+        onKeyDown: onPickerKeyDown,
+      },
+        h('div', { className: 'dsm-fu-tabs', role: 'tablist', 'aria-label': t('followups.pickerLabel') },
+          h('button', {
+            id: tabLatestId,
+            type: 'button',
+            role: 'tab',
+            'aria-selected': latestSelected ? 'true' : 'false',
+            'aria-controls': tabPanelId,
+            tabIndex: 0,
+            className: 'dsm-fu-tab' + (latestSelected ? ' dsm-fu-tab-on' : ''),
+            disabled: submitting,
+            onClick: () => changeMode('latest'),
+          }, t('followups.tabLatest')),
+          h('button', {
+            id: tabIdId,
+            type: 'button',
+            role: 'tab',
+            'aria-selected': latestSelected ? 'false' : 'true',
+            'aria-controls': tabPanelId,
+            tabIndex: 0,
+            className: 'dsm-fu-tab' + (!latestSelected ? ' dsm-fu-tab-on' : ''),
+            disabled: submitting,
+            onClick: () => changeMode('id'),
+          }, t('followups.tabId'))),
+        h('div', {
+          id: tabPanelId,
+          role: 'tabpanel',
+          'aria-labelledby': latestSelected ? tabLatestId : tabIdId,
+          className: latestSelected ? 'dsm-fu-tabpanel' : 'dsm-fu-tabpanel dsm-fu-idpanel',
+        }, latestSelected ? renderLatest() : renderIdLookup()))
+    }
+
+    const renderSourceArea = () => {
+      if (initializing) {
+        return h('div', { className: 'dsm-fu-sourcecard dsm-fu-sourcecard-loading', role: 'status' },
+          h('span', { className: 'dsm-spinner dsm-spinner-dark', 'aria-hidden': 'true' }),
+          h('span', null, t('followups.checkingCurrent')))
+      }
+      if (pickerOpen) return renderPicker()
+      if (selected === null) {
+        return h('div', { className: 'dsm-fu-sourcecard' },
+          h('div', { className: 'dsm-fu-sourcecard-main' },
+            h('div', { className: 'dsm-fu-source-title' }, t('followups.needSource'))),
+          h('button', {
+            type: 'button',
+            ref: chooseButtonRef,
+            className: 'dsm-link dsm-fu-change',
+            disabled: submitting,
+            onClick: openPicker,
+          }, t('followups.chooseSession')))
+      }
+      const wsInfo = workspaceInfoForRow(selected, sourceData.workspaces)
+      const workspaceLine = wsInfo.title.length > 0 ? wsInfo.title : t('followups.ungrouped')
+      return h('div', { className: 'dsm-fu-sourcecard' },
+        h('div', { className: 'dsm-fu-sourcecard-main' },
+          h('div', { className: 'dsm-fu-source-title' },
+            sourceTitleOf(t, selected),
+            selected.blank === true ? h('span', { className: 'dsm-fu-badge' }, t('followups.blankSession')) : null),
+          h('div', { className: 'dsm-fu-source-ws' },
+            h('span', null, workspaceLine),
+            wsInfo.path.length > 0 && wsInfo.path !== wsInfo.title
+              ? h('span', { className: 'dsm-fu-source-path', title: wsInfo.path }, ' · ' + wsInfo.path)
+              : null)),
+        h('button', {
+          type: 'button',
+          ref: changeButtonRef,
+          className: 'dsm-link dsm-fu-change',
+          disabled: submitting,
+          onClick: openPicker,
+        }, t('followups.change')))
+    }
+
+    const chips = []
+    for (const image of images) {
+      chips.push(h(AttachmentChip, {
+        key: 'image-' + image.localId,
+        t,
+        name: image.name,
+        bytes: image.bytes,
+        image: true,
+        src: image.preview,
+        onRemove: () => removeImage(image.localId),
+      }))
+    }
+    for (const file of files) {
+      chips.push(h(AttachmentChip, {
+        key: 'file-' + file.fileId,
+        t,
+        name: file.name,
+        bytes: file.bytes,
+        image: false,
+        warning: file.expired === true ? t('followups.attachmentExpiredChip') : undefined,
+        onRemove: () => removeFile(file.fileId),
+      }))
+    }
+    for (const item of uploads) {
+      chips.push(h(UploadChip, {
+        key: item.localId,
+        t,
+        item,
+        onRemove: () => removeUpload(item.localId),
+        onRetry: () => retryUpload(item),
+      }))
+    }
+
+    const destPath = destWorkspace === null
+      ? ''
+      : (typeof destWorkspace.path === 'string' ? destWorkspace.path.trim() : '')
+    const timingLine = selected === null ? null : t(timingHintKey(selectedTiming))
+
+    return ReactDOM.createPortal(
+      h('div', {
+        className: 'dsm-backdrop',
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget) requestClose()
+        },
+      },
+        h('div', {
+          className: 'dsm-dialog dsm-fu-dialog' + (dropping ? ' dsm-fu-drop' : ''),
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-labelledby': titleId,
+          tabIndex: -1,
+          ref: panelRef,
+          onKeyDown,
+          onDragOver: (event) => {
+            if (submittingRef.current || !eventHasFiles(event)) return
+            event.preventDefault()
+            if (event.dataTransfer) {
+              try {
+                event.dataTransfer.dropEffect = 'copy'
+              } catch {
+                // read-only in some browsers
+              }
+            }
+            if (!dropping) setDropping(true)
+          },
+          onDragLeave: () => {
+            if (dropping) setDropping(false)
+          },
+          onDrop: (event) => {
+            if (!eventHasFiles(event)) return
+            event.preventDefault()
+            setDropping(false)
+            if (submittingRef.current) return
+            const dropped = [...(event.dataTransfer?.files ?? [])]
+            if (dropped.length > 0) void acceptFiles(dropped)
+          },
+          onPaste: (event) => {
+            const pasted = [...(event.clipboardData?.files ?? [])]
+            if (pasted.length === 0 || submittingRef.current) return
+            event.preventDefault()
+            void acceptFiles(pasted)
+          },
+        },
+          h('header', { className: 'dsm-dialog-head' },
+            h('h2', { id: titleId, className: 'dsm-dialog-title' }, t('followups.dialogTitle')),
+            h('button', {
+              type: 'button',
+              className: 'dsm-icon-btn',
+              'aria-label': t('dialog.close'),
+              title: t('dialog.close'),
+              disabled: submitting,
+              onClick: requestClose,
+            }, h(CloseIcon))),
+          h('div', { className: 'dsm-fu-body' },
+            h('div', { className: 'dsm-fu-field' },
+              h('div', { className: 'dsm-fu-labelrow' },
+                h('span', { className: 'dsm-label' }, t('followups.sourceLabel'))),
+              renderSourceArea(),
+              submitState.sourceProblem !== null && !initializing
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.sourceProblem))
+                : null),
+            h('div', { className: 'dsm-fu-field' },
+              h('div', { className: 'dsm-fu-labelrow' },
+                h('label', { htmlFor: messageId, className: 'dsm-label' }, t('followups.messageLabel')),
+                h('button', {
+                  type: 'button',
+                  className: 'dsm-btn-ghost dsm-fu-attach-btn',
+                  disabled: submitting,
+                  onClick: () => {
+                    const node = fileInputRef.current
+                    if (node !== null && node !== undefined && typeof node.click === 'function') node.click()
+                  },
+                }, h(PaperclipGlyph), h('span', null, t('followups.attach'))),
+                h('input', {
+                  ref: fileInputRef,
+                  type: 'file',
+                  multiple: true,
+                  className: 'dsm-file-input',
+                  tabIndex: -1,
+                  'aria-hidden': 'true',
+                  disabled: submitting,
+                  onChange: (event) => {
+                    const input = event.target
+                    const picked = [...(input.files ?? [])]
+                    try {
+                      input.value = ''
+                    } catch {
+                      // some test doubles are read-only
+                    }
+                    if (picked.length > 0) void acceptFiles(picked)
+                  },
+                })),
+              h('textarea', {
+                id: messageId,
+                ref: textRef,
+                rows: 3,
+                className: 'dsm-textarea dsm-fu-textarea',
+                value: text,
+                placeholder: t('followups.messagePlaceholder'),
+                disabled: submitting,
+                onChange: (event) => {
+                  setText(event.target.value)
+                  invalidateDraftId()
+                  setFailure(null)
+                },
+              }),
+              chips.length > 0
+                ? h('div', { className: 'dsm-attach-list dsm-fu-chips' }, ...chips)
+                : null,
+              imageLimitHit
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t('editor.imageLimit'))
+                : null,
+              submitState.uploadProblem !== null
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.uploadProblem))
+                : null,
+              submitState.contentProblem !== null
+                ? h('p', { className: 'dsm-fu-hint' }, t(submitState.contentProblem))
+                : null,
+              h('p', { className: 'dsm-fu-hint' }, t('followups.historyNotCopied'))),
+            h('div', { className: 'dsm-fu-field' },
+              h('label', { htmlFor: destSelectId, className: 'dsm-label' }, t('followups.destLabel')),
+              h('select', {
+                id: destSelectId,
+                className: 'dsm-input dsm-select dsm-fu-select',
+                value: submitState.destWorkspaceId ?? '',
+                disabled: submitting,
+                onChange: (event) => {
+                  const value = event.target.value
+                  setDestOverride(value.length === 0 ? null : value)
+                  invalidateDraftId()
+                  setFailure(null)
+                },
+              },
+                h('option', { value: '' }, t('followups.destPlaceholder')),
+                ...sourceData.workspaces.map(workspace => h('option', {
+                  key: workspace.id,
+                  value: workspace.id,
+                }, workspaceOptionLabel(workspace, sourceData.workspaces)))),
+              destPath.length > 0
+                ? h('p', { className: 'dsm-fu-dest-path', title: destPath }, destPath)
+                : null,
+              submitState.destProblem !== null
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.destProblem))
+                : null),
+            timingLine === null
+              ? null
+              : h('p', { className: 'dsm-fu-timing', role: 'status' }, timingLine),
+            failure !== null
+              ? h('p', { className: 'dsm-error dsm-fu-error', role: 'alert' }, followupErrorText(t, failure))
+              : null),
+          h('footer', { className: 'dsm-fu-foot' },
+            h('button', {
+              type: 'button',
+              className: 'dsm-btn-ghost',
+              disabled: submitting,
+              onClick: requestClose,
+            }, t('dialog.cancel')),
+            h('button', {
+              type: 'button',
+              className: 'dsm-btn dsm-btn-primary dsm-fu-submit',
+              disabled: !canSubmit,
+              'aria-busy': submitting ? 'true' : 'false',
+              onClick: submit,
+            },
+              submitting ? h('span', { className: 'dsm-spinner', 'aria-hidden': 'true' }) : null,
+              submitting ? t('followups.queuing') : t('followups.submit'))),
+          confirmDiscard
+            ? h(ConfirmDialog, {
+              t,
+              title: t('followups.discardTitle'),
+              body: t('followups.discardBody'),
+              confirmLabel: t('followups.discardYes'),
+              cancelLabel: t('followups.discardNo'),
+              busy: false,
+              onConfirm: () => {
+                setConfirmDiscard(false)
+                if (typeof onClose === 'function') onClose()
+              },
+              onCancel: () => setConfirmDiscard(false),
+            })
+            : null)),
+      document.body)
+  }
+
   // ---------------------------------------------------------------- styles
 
   function stylesheet() {
@@ -3212,10 +6032,25 @@ export function createClientPlugin(require) {
   }
 
   const CSS = `
+:root{
+  --dsm-accent-bg:${ORANGE};
+  --dsm-accent-bg-hover:${ORANGE_HOVER};
+  --dsm-accent-fg:#FFFFFF;
+  --dsm-accent-text:#B93E0A;
+  --dsm-accent-soft:rgba(194,65,12,.10);
+  --dsm-accent-border:rgba(194,65,12,.38);
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --dsm-accent-text:#FDBA74;
+    --dsm-accent-soft:rgba(251,146,60,.16);
+    --dsm-accent-border:rgba(253,186,116,.42);
+  }
+}
 .dsm-btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border:none;border-radius:999px;
   font:inherit;font-size:12px;font-weight:600;line-height:1;cursor:pointer;white-space:nowrap;
-  background:${ORANGE};color:#fff;transition:background .15s ease,opacity .15s ease}
-.dsm-btn:hover:not([disabled]){background:${ORANGE_HOVER}}
+  background:var(--dsm-accent-bg,${ORANGE});color:var(--dsm-accent-fg,#fff);transition:background .15s ease,opacity .15s ease}
+.dsm-btn:hover:not([disabled]){background:var(--dsm-accent-bg-hover,${ORANGE_HOVER})}
 .dsm-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
 .dsm-btn[disabled]{opacity:.45;cursor:not-allowed}
 .dsm-btn-short{display:none}
@@ -3247,7 +6082,7 @@ export function createClientPlugin(require) {
 .dsm-chip{height:26px;padding:0 10px;border-radius:999px;cursor:pointer;font:inherit;font-size:11.5px;
   border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-layer-2,#f4f4f5);
   color:var(--dsw-alias-label-primary,#18181b)}
-.dsm-chip:hover:not([disabled]){border-color:${ORANGE};color:${ORANGE_HOVER}}
+.dsm-chip:hover:not([disabled]){border-color:var(--dsm-accent-border,#C2410C);color:var(--dsm-accent-text,#B93E0A)}
 .dsm-fields{display:grid;grid-template-columns:1.6fr .8fr .8fr auto;gap:8px;align-items:end}
 .dsm-field{display:flex;flex-direction:column;gap:4px;min-width:0}
 .dsm-field-meridiem{flex-direction:row;align-items:center;gap:4px}
@@ -3259,7 +6094,7 @@ export function createClientPlugin(require) {
 .dsm-seg{height:34px;min-width:38px;padding:0 8px;border-radius:8px;font:inherit;font-size:12px;font-weight:600;cursor:pointer;
   border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-base,#fff);
   color:var(--dsw-alias-label-secondary,#71717a)}
-.dsm-seg-on{border-color:${ORANGE};color:#fff;background:${ORANGE}}
+.dsm-seg-on{border-color:var(--dsm-accent-bg,${ORANGE});color:var(--dsm-accent-fg,#fff);background:var(--dsm-accent-bg,${ORANGE})}
 .dsm-seg-row{display:flex;gap:4px}
 .dsm-seg-wide{flex:1 1 0}
 .dsm-dest{display:flex;flex-direction:column;gap:4px;padding-top:4px;
@@ -3363,11 +6198,12 @@ export function createClientPlugin(require) {
 .dsm-page-count{margin:0;font-size:13px;color:var(--dsw-alias-label-secondary,#71717a)}
 .dsm-page-tools{display:flex;align-items:center;align-self:center;gap:10px;margin-left:auto}
 .dsm-page-tools .dsm-scope{margin-left:0}
-.dsm-page-clear{height:26px;padding:0 12px;border-radius:999px;cursor:pointer;font:inherit;
-  font-size:11.5px;font-weight:650;border:1px solid ${ORANGE};background:${ORANGE};color:#fff;
+.dsm-page-clear{height:30px;padding:0 12px;border-radius:8px;cursor:pointer;font:inherit;
+  font-size:12px;font-weight:600;border:1px solid var(--dsw-alias-border-l1,#d4d4d8);background:transparent;
+  color:var(--dsw-alias-label-primary,#18181b);
   transition:background .15s ease,opacity .15s ease}
-.dsm-page-clear:hover:not([disabled]){background:${ORANGE_HOVER};border-color:${ORANGE_HOVER}}
-.dsm-page-clear:focus-visible{outline:2px solid ${ORANGE};outline-offset:2px}
+.dsm-page-clear:hover:not([disabled]){background:var(--dsw-alias-bg-layer-2,#f4f4f5)}
+.dsm-page-clear:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
 .dsm-page-clear:disabled{opacity:.55;cursor:default}
 .dsm-page-spacer{flex:1 1 auto}
 .dsm-page-notice{margin:0;font-size:12.5px;color:var(--dsw-alias-label-secondary,#52525b);
@@ -3411,8 +6247,8 @@ export function createClientPlugin(require) {
 .dsm-card-attention .dsm-card-actions{opacity:1}
 .dsm-card-attention .dsm-action-text{display:inline}
 .dsm-card-auto-reason{margin:0;font-size:11.5px;line-height:1.4;color:var(--dsw-alias-state-warn-primary,#b45309);overflow-wrap:anywhere}
-.dsm-card-attention .dsm-auto-action{font-weight:600;color:${ORANGE_HOVER};background:rgba(249,115,22,.12)}
-.dsm-card-attention .dsm-auto-action:hover:not([disabled]){background:rgba(249,115,22,.20);color:${ORANGE_HOVER}}
+.dsm-card-attention .dsm-auto-action{font-weight:600;color:var(--dsm-accent-text,#B93E0A);background:rgba(249,115,22,.12)}
+.dsm-card-attention .dsm-auto-action:hover:not([disabled]){background:rgba(249,115,22,.20);color:var(--dsm-accent-text,#B93E0A)}
 .dsm-auto-off{color:var(--dsw-alias-label-secondary,#52525b)}
 .dsm-card-time{flex:none;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;padding-top:1px;
   color:var(--dsw-alias-label-primary,#18181b);white-space:nowrap}
@@ -3555,6 +6391,185 @@ export function createClientPlugin(require) {
   .dsm-confirm-dialog,.dsm-confirm-backdrop{animation:none}
   .dsm-action{transition:none}
 }
+
+/* ---------------------------------------------------------------- follow-up sessions */
+.dsm-page-head{display:flex;flex-direction:column;align-items:stretch;gap:10px}
+.dsm-page-head-row{display:flex;align-items:center;justify-content:space-between;gap:10px 12px;flex-wrap:wrap;min-width:0}
+.dsm-page-heading{display:flex;align-items:baseline;gap:8px 10px;flex-wrap:wrap;min-width:0}
+.dsm-page-tools{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;min-width:0;margin-left:auto}
+.dsm-page-tools .dsm-fu-new{height:32px;padding:0 14px;border-radius:8px;font-size:12.5px;flex:none}
+.dsm-page-tools .dsm-page-clear{flex:none}
+.dsm-fu-list-error{margin:0}
+.dsm-fu-hidden-notice{display:flex;align-items:center;gap:2px;flex-wrap:wrap}
+.dsm-fu-hidden-notice .dsm-link{font-size:12.5px;height:auto;min-height:24px;padding:0 4px}
+.dsm-fu-ready{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap;padding:8px 10px;border-radius:10px;
+  border:1px solid var(--dsm-accent-border,#C2410C);background:var(--dsm-accent-soft,rgba(194,65,12,.10));
+  color:var(--dsw-alias-label-primary,#18181b);font-size:12.5px;line-height:1.4}
+.dsm-fu-ready-open{font-size:12.5px;font-weight:650;min-height:26px;padding:0 6px}
+.dsm-fu-ready-dismiss{margin-left:auto;flex:none}
+.dsm-fu-sessionid{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:1.4;
+  color:var(--dsw-alias-label-secondary,#52525b);overflow-wrap:anywhere;user-select:all}
+.dsm-fu-section{gap:8px}
+.dsm-fu-card{display:flex;flex-direction:column;gap:7px;padding:12px 14px;border-radius:12px;
+  border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-layer-1,#fafafa);
+  color:var(--dsw-alias-label-primary,#18181b);min-width:0}
+.dsm-fu-card-failed{border-left:3px solid var(--dsw-alias-state-error-primary,#dc2626);padding-left:12px}
+.dsm-fu-card-recent{background:var(--dsw-alias-bg-base,#fff)}
+.dsm-fu-route{margin:0;font-size:13px;line-height:1.5;color:var(--dsw-alias-label-secondary,#52525b);
+  min-width:0;overflow-wrap:anywhere}
+.dsm-fu-source-btn{display:inline;padding:1px 2px;margin:0 -2px;border:none;border-radius:4px;background:transparent;
+  font:inherit;font-weight:650;color:var(--dsm-accent-text,#B93E0A);cursor:pointer;text-align:left;
+  text-decoration:underline;text-decoration-style:dotted;text-underline-offset:2px;overflow-wrap:anywhere;line-height:inherit}
+.dsm-fu-source-btn:hover:not([disabled]){text-decoration-style:solid}
+.dsm-fu-source-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-source-btn[disabled]{opacity:.55;cursor:default}
+.dsm-fu-source-name{font-weight:650;color:var(--dsw-alias-label-primary,#18181b);overflow-wrap:anywhere}
+.dsm-fu-dest{font-weight:650;color:var(--dsw-alias-label-primary,#18181b);overflow-wrap:anywhere}
+.dsm-fu-preview{margin:0;font-size:13.5px;line-height:1.45;color:var(--dsw-alias-label-primary,#18181b);
+  white-space:pre-wrap;overflow-wrap:anywhere;overflow:hidden;display:-webkit-box;
+  -webkit-line-clamp:2;-webkit-box-orient:vertical}
+.dsm-fu-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin:0;font-size:11.5px;
+  color:var(--dsw-alias-label-secondary,#52525b)}
+.dsm-fu-attach-count{display:inline-flex;align-items:center;gap:4px;min-width:0}
+.dsm-fu-foot{display:flex;align-items:flex-start;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;min-width:0}
+.dsm-fu-status{margin:0;flex:1 1 170px;min-width:0;font-size:12px;line-height:1.45;
+  color:var(--dsw-alias-label-secondary,#52525b);overflow-wrap:anywhere}
+.dsm-fu-status-attention{color:var(--dsw-alias-state-warn-primary,#b45309);font-weight:600}
+.dsm-fu-status-warn{color:var(--dsw-alias-state-warn-primary,#b45309)}
+.dsm-fu-status-error{color:var(--dsw-alias-state-error-primary,#dc2626);font-weight:600}
+.dsm-fu-status-done{color:#15803d;font-weight:600}
+.dsm-fu-status-muted{color:var(--dsw-alias-label-secondary,#52525b)}
+.dsm-fu-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;flex:0 1 auto;min-width:0}
+.dsm-fu-action{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:28px;padding:3px 10px;
+  border-radius:7px;border:1px solid var(--dsw-alias-border-l1,#d4d4d8);background:var(--dsw-alias-bg-base,#fff);
+  color:var(--dsw-alias-label-primary,#18181b);font:inherit;font-size:12px;font-weight:550;line-height:1.25;
+  cursor:pointer;white-space:normal;text-align:center}
+.dsm-fu-action:hover:not([disabled]){background:var(--dsw-alias-bg-layer-2,#f4f4f5)}
+.dsm-fu-action:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-action[disabled]{opacity:.5;cursor:not-allowed}
+.dsm-fu-action-danger{color:var(--dsw-alias-state-error-primary,#dc2626);border-color:rgba(220,38,38,.35)}
+.dsm-fu-action-open{border-color:var(--dsm-accent-border,#C2410C);color:var(--dsm-accent-text,#B93E0A);font-weight:650}
+.dsm-fu-inline-confirm{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px}
+.dsm-fu-confirm-text{font-size:12px;line-height:1.4;color:var(--dsw-alias-label-secondary,#52525b)}
+.dsm-fu-recent-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.dsm-fu-open-latest{font-size:12px;font-weight:600;min-height:26px;padding:0 6px}
+.dsm-link:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+
+.dsm-fu-dialog{width:min(460px,100%);gap:12px;padding:16px;max-height:min(92vh,calc(100dvh - 32px));overflow:hidden}
+.dsm-fu-dialog .dsm-dialog-head{flex:none}
+.dsm-fu-body{display:flex;flex-direction:column;gap:12px;min-height:0;overflow-y:auto;overscroll-behavior:contain;
+  padding:2px;margin:-2px}
+.dsm-fu-field{display:flex;flex-direction:column;gap:6px;min-width:0}
+.dsm-fu-labelrow{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;flex-wrap:wrap}
+.dsm-fu-labelrow .dsm-label{font-size:12px}
+.dsm-fu-sourcecard{display:flex;align-items:center;gap:10px;min-width:0;padding:10px;border-radius:10px;
+  border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-layer-1,#fafafa)}
+.dsm-fu-sourcecard-loading{justify-content:flex-start;color:var(--dsw-alias-label-secondary,#52525b);font-size:12.5px}
+.dsm-fu-sourcecard-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:3px}
+.dsm-fu-source-title{font-size:13px;font-weight:650;line-height:1.4;color:var(--dsw-alias-label-primary,#18181b);
+  overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.dsm-fu-source-ws{display:flex;flex-wrap:wrap;gap:0;font-size:11.5px;line-height:1.4;
+  color:var(--dsw-alias-label-secondary,#52525b);min-width:0}
+.dsm-fu-source-path{overflow-wrap:anywhere;min-width:0}
+.dsm-fu-badge{display:inline-block;margin-left:6px;padding:0 6px;border-radius:999px;font-size:10.5px;font-weight:600;
+  line-height:1.6;color:var(--dsw-alias-label-secondary,#52525b);
+  background:var(--dsw-alias-bg-layer-2,#f4f4f5);border:1px solid var(--dsw-alias-border-l1,#e4e4e7);white-space:nowrap}
+.dsm-fu-change{flex:none;font-size:12px;font-weight:600;min-height:28px;padding:0 6px;color:var(--dsm-accent-text,#B93E0A)}
+.dsm-fu-choose{flex:none;font-size:12px;font-weight:600;min-height:28px;padding:0 8px;
+  border:1px solid var(--dsm-accent-border,#C2410C);border-radius:7px;background:transparent;
+  color:var(--dsm-accent-text,#B93E0A);cursor:pointer;font-family:inherit}
+.dsm-fu-choose:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-picker{display:flex;flex-direction:column;gap:8px;min-width:0;padding:10px;border-radius:10px;
+  border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-layer-1,#fafafa)}
+.dsm-fu-picker:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-tabs{display:flex;gap:3px;padding:2px;border-radius:9px;background:var(--dsw-alias-bg-layer-2,#f4f4f5);
+  border:1px solid var(--dsw-alias-border-l1,#e4e4e7)}
+.dsm-fu-tab{flex:1 1 0;min-width:0;min-height:30px;padding:4px 8px;border:none;border-radius:7px;background:transparent;
+  color:var(--dsw-alias-label-secondary,#52525b);font:inherit;font-size:12px;font-weight:600;line-height:1.25;
+  cursor:pointer;white-space:normal}
+.dsm-fu-tab:hover:not([disabled]){color:var(--dsw-alias-label-primary,#18181b)}
+.dsm-fu-tab:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-tab-on{background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#18181b);
+  box-shadow:0 1px 2px rgba(9,9,11,.12)}
+.dsm-fu-tab[disabled]{opacity:.55;cursor:not-allowed}
+.dsm-fu-tabpanel{display:flex;flex-direction:column;gap:6px;min-width:0}
+.dsm-fu-filter{height:32px;font-size:12.5px}
+.dsm-fu-listbox{display:flex;flex-direction:column;gap:2px;max-height:240px;overflow-y:auto;overscroll-behavior:contain;
+  border-radius:8px;outline:none}
+.dsm-fu-listbox:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-option{display:flex;align-items:flex-start;gap:8px;min-height:40px;padding:7px 8px;border-radius:8px;
+  border:1px solid transparent;border-left:2px solid transparent;cursor:pointer;min-width:0;text-align:left}
+.dsm-fu-option:hover{background:var(--dsw-alias-bg-layer-2,#f4f4f5)}
+.dsm-fu-option-active{background:var(--dsw-alias-bg-layer-2,#f4f4f5);
+  border-left-color:var(--dsm-accent-text,#B93E0A)}
+.dsm-fu-option-selected{border-color:var(--dsm-accent-border,#C2410C)}
+.dsm-fu-option-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
+.dsm-fu-option-title{font-size:12.5px;font-weight:600;line-height:1.35;color:var(--dsw-alias-label-primary,#18181b);
+  overflow-wrap:anywhere;min-width:0}
+.dsm-fu-option-meta{font-size:11px;line-height:1.4;color:var(--dsw-alias-label-secondary,#52525b);overflow-wrap:anywhere}
+.dsm-fu-option-check{flex:none;font-size:12px;font-weight:700;color:var(--dsm-accent-text,#B93E0A);line-height:1.4}
+.dsm-fu-state{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:0;padding:8px 2px;font-size:12px;
+  line-height:1.45;color:var(--dsw-alias-label-secondary,#52525b)}
+.dsm-fu-state-error{color:var(--dsw-alias-state-error-primary,#dc2626)}
+.dsm-fu-preview-card{display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:10px;
+  border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-base,#fff);min-width:0}
+.dsm-fu-preview-main{display:flex;flex-direction:column;gap:3px;min-width:0}
+.dsm-fu-action-use{align-self:flex-start}
+.dsm-fu-attach-btn{display:inline-flex;align-items:center;gap:5px;height:28px;min-height:28px;padding:0 9px;
+  font-size:11.5px;font-weight:600;flex:none}
+.dsm-fu-textarea{min-height:80px;max-height:200px;resize:none;overflow-y:auto;line-height:1.45;padding:10px;font-size:13px}
+.dsm-fu-chips{margin-top:0}
+.dsm-fu-hint{margin:0;font-size:11.5px;line-height:1.45;color:var(--dsw-alias-label-secondary,#52525b);overflow-wrap:anywhere}
+.dsm-fu-hint-warn{color:var(--dsw-alias-state-warn-primary,#b45309)}
+.dsm-fu-dest-path{margin:0;font-size:11px;line-height:1.4;color:var(--dsw-alias-label-secondary,#52525b);
+  overflow-wrap:anywhere}
+.dsm-fu-timing{margin:0;font-size:12px;line-height:1.45;color:var(--dsw-alias-label-secondary,#52525b);
+  overflow-wrap:anywhere}
+.dsm-fu-error{margin:0}
+.dsm-fu-drop{outline:2px dashed var(--dsm-accent-text,#B93E0A);outline-offset:-6px}
+.dsm-fu-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:10px;flex:none;
+  border-top:1px solid var(--dsw-alias-border-l1,#f0f0f1)}
+.dsm-fu-foot .dsm-btn,.dsm-fu-foot .dsm-btn-ghost{white-space:normal;text-align:center}
+.dsm-fu-submit{min-width:132px;justify-content:center}
+@media (prefers-color-scheme:dark){
+  .dsm-fu-status-done{color:#86EFAC}
+}
+@media (pointer:coarse){
+  .dsm-fu-action,.dsm-fu-change,.dsm-fu-choose,.dsm-fu-open-latest,.dsm-fu-viewall,.dsm-fu-ready-open{min-height:44px}
+  .dsm-fu-tab{min-height:44px}
+  .dsm-fu-option{min-height:48px}
+  .dsm-fu-attach-btn{min-height:44px;padding:0 12px}
+}
+@media (max-width:640px){
+  .dsm-page-tools{width:100%;margin-left:0}
+  .dsm-page-tools .dsm-fu-new{flex:1 1 100%;min-height:44px;justify-content:center;font-size:14px}
+  .dsm-page-clear,.dsm-scope-btn,.dsm-fu-action,.dsm-fu-change,.dsm-fu-choose,.dsm-fu-open-latest{min-height:44px}
+  .dsm-fu-foot{flex-direction:column;align-items:stretch}
+  .dsm-fu-status{flex:1 1 100%}
+  .dsm-fu-actions{width:100%;justify-content:flex-start}
+  .dsm-fu-ready-open,.dsm-fu-hidden-notice .dsm-link{min-height:44px;font-size:13px}
+  .dsm-fu-source-btn{display:inline-flex;align-items:center;min-height:44px;margin:-8px -2px;padding:8px 2px}
+  .dsm-fu-dialog{width:100%;max-height:92vh;max-height:92dvh;height:auto;padding:0;gap:0;border-radius:18px 18px 0 0;border-bottom:none}
+  .dsm-fu-dialog .dsm-dialog-head{padding:16px 16px 0}
+  .dsm-fu-dialog .dsm-dialog-title{font-size:16px}
+  .dsm-fu-dialog .dsm-icon-btn{min-width:44px;height:44px}
+  .dsm-fu-body{padding:12px 16px 16px;margin:0;overflow-y:auto;flex:1 1 auto;min-height:0}
+  .dsm-fu-dialog .dsm-fu-foot{padding:12px 16px max(12px,env(safe-area-inset-bottom));flex-direction:row;
+    flex-wrap:wrap;margin:0}
+  .dsm-fu-dialog .dsm-fu-foot .dsm-btn-ghost,.dsm-fu-dialog .dsm-fu-foot .dsm-btn{flex:1 1 120px;min-height:44px;justify-content:center}
+  .dsm-fu-dialog .dsm-input,.dsm-fu-dialog .dsm-select,.dsm-fu-dialog .dsm-textarea,.dsm-fu-dialog .dsm-fu-filter{font-size:16px}
+  .dsm-fu-dialog .dsm-input,.dsm-fu-dialog .dsm-select{height:44px;min-height:44px}
+  .dsm-fu-textarea{min-height:88px}
+  .dsm-fu-tab{min-height:44px;font-size:13px}
+  .dsm-fu-option{min-height:48px;padding:8px}
+  .dsm-fu-attach-btn{min-height:44px;padding:0 12px}
+  .dsm-fu-dialog .dsm-attach-remove{min-width:44px;height:44px}
+  .dsm-fu-sourcecard{padding:8px 10px}
+  .dsm-fu-picker{padding:8px}
+}
+@media (prefers-reduced-motion:reduce){
+  .dsm-fu-action,.dsm-fu-option,.dsm-fu-tab,.dsm-page-clear,.dsm-fu-source-btn{transition:none}
+}
 `
 
   // ---------------------------------------------------------------- apply
@@ -3613,8 +6628,21 @@ export function createClientPlugin(require) {
 
     ctx.inject(['layout'], (scope) => {
       services.layout = scope.layout
+      bumpServices()
       return () => {
         services.layout = undefined
+        bumpServices()
+      }
+    })
+
+    // Optional workspace navigation: manual Open and guarded auto-open use it
+    // when present; otherwise the UI offers Copy session ID instead.
+    ctx.inject(['uiWorkspace'], (scope) => {
+      services.uiWorkspace = scope.uiWorkspace
+      bumpServices()
+      return () => {
+        services.uiWorkspace = undefined
+        bumpServices()
       }
     })
 
@@ -3667,9 +6695,70 @@ export function createClientPlugin(require) {
     __internals: {
       panelId: PANEL_ID,
       ScheduledPage,
+      FollowupDialog,
+      FollowupCard,
       // The tab's shared store, so a test can render the page with the rows and
       // finished count a live /list-all answer would have left behind. Test-only.
       allState,
+      followupState,
+      loadFollowups,
+      refreshFollowupsNow,
+      setFollowupScope,
+      upsertFollowup,
+      removeFollowup,
+      subscribeFollowups,
+      setFollowupWatcher,
+      followupListUrl,
+      followupSourcesUrl,
+      followupActionUrl,
+      followupErrors: FOLLOWUP_ERROR_KEYS,
+      followupFailures: FOLLOWUP_FAILURE_KEYS,
+      followupTiming: FOLLOWUP_TIMING_KEYS,
+      followupWaiting: FOLLOWUP_WAITING_KEYS,
+      followupWaitingPriority: FOLLOWUP_WAITING_PRIORITY,
+      normalizeTiming,
+      timingHintKey,
+      followupErrorText,
+      sourceLookupErrorKey,
+      safeBoundError,
+      normalizeSourceRow,
+      sourceTitleOf,
+      followupSourceTitle,
+      followupDestinationTitle,
+      sortSourceRows,
+      latestSourceRows,
+      searchSourceRows,
+      sourceListModel,
+      sourceMatchesQuery,
+      findWorkspaceById,
+      workspaceDisplayOf,
+      workspaceTitleIsDuplicate,
+      workspaceOptionLabel,
+      workspaceInfoForRow,
+      sourceWorkspaceLine,
+      relativeTimeText,
+      sourceDuplicateTitles,
+      sourceNeedsShortId,
+      attachmentNamesOf,
+      followupAttachmentCount,
+      followupPreview,
+      pickWaitingReason,
+      followupView,
+      followupStatusText,
+      reviewTargetId,
+      countFollowupPending,
+      countFollowupClearable,
+      followupInScope,
+      filterFollowupsByScope,
+      followupSubmitState,
+      followupCreatePayload,
+      mintDraftId,
+      pickPreselectedSession,
+      autoOpenDecision,
+      clearHistoryNotice,
+      copyTextToClipboard,
+      layoutActivePanelId,
+      isEditableElement,
       EditorSheet,
       ScheduleDialog,
       ConfirmDialog,

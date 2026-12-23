@@ -51,7 +51,7 @@ let loadCount = 0
  * Execute the bundle and materialize its factory.
  * @returns the plugin object the bundle exports.
  */
-async function loadBundle() {
+async function loadBundle(overrides = {}) {
   const registry = new Map()
   globalThis.window = {
     __ModuleLoader__: {
@@ -65,7 +65,13 @@ async function loadBundle() {
   await import(`${pathToFileURL(join(ROOT, 'client.js')).href}?load=${loadCount}`)
   const factory = registry.get(NS)
   assert.ok(factory !== undefined, 'the bundle registers one factory under its package name')
-  return factory(fakeRequire)
+  const react = overrides.react ?? fakeReact
+  const dom = overrides.dom ?? fakeReactDom
+  return factory((specifier) => {
+    if (specifier === 'react') return react
+    if (specifier === 'react-dom' || specifier === 'react-dom/client') return dom
+    throw new Error(`client bundle requested an unavailable module: ${specifier}`)
+  })
 }
 
 function translate(dictionary) {
@@ -78,6 +84,18 @@ function translate(dictionary) {
 
 test('the committed bundle equals a fresh build', () => {
   assert.equal(read('client.js'), buildClient(), 'run `node scripts/build-client.mjs`')
+})
+
+test('filled accent buttons keep the original orange in light and dark schemes', () => {
+  const source = read('client.src.js')
+  assert.match(source, /--dsm-accent-bg:\$\{ORANGE\};/)
+  assert.match(source, /--dsm-accent-bg-hover:\$\{ORANGE_HOVER\};/)
+  const darkStart = source.indexOf('@media (prefers-color-scheme:dark)')
+  const darkBlock = source.slice(darkStart, source.indexOf('.dsm-btn{', darkStart))
+  assert.equal(darkBlock.includes('--dsm-accent-bg:'), false, 'dark mode does not replace the original orange')
+  assert.equal(darkBlock.includes('--dsm-accent-fg:'), false, 'dark mode keeps the original white button label')
+  assert.match(source, /background:var\(--dsm-accent-bg,\$\{ORANGE\}\)/)
+  assert.match(source, /background:var\(--dsm-accent-bg-hover,\$\{ORANGE_HOVER\}\)/)
 })
 
 test('both dictionaries declare the same keys', () => {
@@ -196,7 +214,7 @@ test('apply registers the composer button, the strip and the shortcut', async ()
   assert.equal(typeof entry.component, 'function')
 
   assert.equal(shortcutScopeUsed, true, 'the shortcut is registered inside a shortcuts scope')
-  assert.deepEqual(injectCalls.sort(), [['layout'], ['modelDirectories'], ['sessions'], ['shortcuts']],
+  assert.deepEqual(injectCalls.sort(), [['layout'], ['modelDirectories'], ['sessions'], ['shortcuts'], ['uiWorkspace']],
     'optional services are requested through their own scopes instead of undeclared property reads')
   assert.equal(commands.length, 1, 'one shortcut command')
   const command = commands[0]
@@ -1244,4 +1262,2121 @@ test('the Scheduled tab and composer strip render auto-continue status and atten
   assert.equal(waitingCard.some(node => node.props.title === en['panel.continueMore']), false,
     'Continue once more appears only when the budget is exhausted')
   assert.ok(waitingCard.some(node => node.props.title === en['panel.turnOffAuto']), 'an active guard can be turned off')
+})
+
+// ---------------------------------------------------------------- follow-up sessions (client)
+
+test('follow-up routes encode scope and every dynamic dictionary key exists in both languages', async () => {
+  const internals = await loadInternals()
+  const en = JSON.parse(read('locale/en.json'))
+  const zh = JSON.parse(read('locale/zh.json'))
+
+  assert.equal(internals.followupListUrl(null), '/api/dsh-scheduled-message/followups/list?scope=all')
+  assert.equal(
+    internals.followupListUrl({ kind: 'workspace', workspaceId: 'ws a/x' }),
+    '/api/dsh-scheduled-message/followups/list?scope=workspace&workspaceId=ws%20a%2Fx',
+  )
+  assert.equal(internals.followupSourcesUrl(), '/api/dsh-scheduled-message/followups/sources')
+  assert.equal(
+    internals.followupSourcesUrl('session a/b'),
+    '/api/dsh-scheduled-message/followups/sources?sessionId=session%20a%2Fb',
+  )
+  assert.equal(internals.followupActionUrl('cancel'), '/api/dsh-scheduled-message/followups/cancel')
+  assert.equal(internals.followupActionUrl('retry'), '/api/dsh-scheduled-message/followups/retry')
+  assert.equal(internals.followupActionUrl('dismiss'), '/api/dsh-scheduled-message/followups/dismiss')
+  assert.equal(
+    internals.clearHistoryUrl({ kind: 'all' }, true),
+    '/api/dsh-scheduled-message/clear-history?scope=all&includeFollowups=true',
+  )
+  assert.equal(
+    internals.clearHistoryUrl({ kind: 'workspace', workspaceId: 'ws-1' }, true),
+    '/api/dsh-scheduled-message/clear-history?scope=workspace&workspaceId=ws-1&includeFollowups=true',
+  )
+
+  const dynamicKeys = [
+    ...Object.values(internals.followupErrors),
+    ...Object.values(internals.followupFailures),
+    ...Object.values(internals.followupTiming),
+    ...Object.values(internals.followupWaiting),
+    'followups.sourceError.unknownSession',
+    'followups.sourceError.archivedSession',
+    'followups.sourceError.unsupportedSession',
+    'followups.sourceError.invalidSession',
+    'followups.sourceError.generic',
+    'followups.status.firing',
+    'followups.status.started',
+    'followups.status.cancelled',
+    'followups.status.unknown',
+  ]
+  for (const key of dynamicKeys) {
+    assert.ok(key in en, 'English defines dynamic key ' + key)
+    assert.ok(key in zh, 'Chinese defines dynamic key ' + key)
+  }
+  assert.equal(en['followups.status.started'], 'New session · Message accepted')
+  assert.equal(en['followups.status.firing'], 'Starting the new session…')
+  for (const value of Object.values(internals.followupWaiting)) {
+    assert.equal(/\b(sent|running)\b/i.test(en[value]), false, 'waiting copy makes no delivery claim: ' + value)
+  }
+  assert.equal(en['followups.status.checking'], 'Checking that work has finished…',
+    'the quiet-window wording matches the master table')
+  for (const key of ['followups.status.firing', 'followups.status.started', 'followups.status.cancelled']) {
+    assert.equal(/\b(sent|running|finished)\b/i.test(en[key]), false, 'status copy makes no false claim: ' + key)
+  }
+  assert.equal(/sent|running|finished/i.test(en['followups.failure.promptFailed']), false)
+  assert.equal(/sent|running|finished/i.test(en['followups.error.generic']), false)
+})
+
+test('follow-up status mapping covers every waiting reason, prioritizes input requests and exposes only legal actions', async () => {
+  const internals = await loadInternals()
+  const en = JSON.parse(read('locale/en.json'))
+  const t = translate(en)
+  const row = (overrides) => ({
+    id: 'fu-1',
+    status: 'waiting',
+    sourceSessionId: 'source-1',
+    sourceTitle: 'Fix checkout tests',
+    sourceShortId: 'source-1',
+    targetWorkspaceId: 'ws-shop',
+    targetWorkspaceTitle: 'Shop',
+    text: 'Review the changes',
+    imageCount: 0,
+    fileCount: 0,
+    createdAt: '2026-11-15T07:00:00.000Z',
+    updatedAt: '2026-11-15T07:00:01.000Z',
+    attempt: 0,
+    ...overrides,
+  })
+
+  for (const reason of internals.followupWaitingPriority) {
+    const view = internals.followupView(row({ waitingReason: reason }))
+    assert.equal(view.status, 'waiting')
+    assert.equal(view.kind, 'active')
+    assert.equal(view.key, internals.followupWaiting[reason], reason + ' has a localized line')
+    assert.equal(view.actions.cancel, true)
+    assert.equal(view.actions.openSource, true)
+    assert.equal(view.actions.retry, false)
+    assert.equal(view.actions.review, false)
+    assert.equal(view.actions.dismiss, false)
+    assert.equal(typeof t(view.key), 'string')
+  }
+  assert.equal(internals.followupView(row({ waitingReason: 'needs-approval' })).tone, 'attention')
+  assert.equal(internals.followupView(row({ waitingReason: 'needs-answer' })).tone, 'attention')
+  assert.equal(internals.followupView(row({ waitingReason: 'waiting-subagents' })).tone, 'active')
+  assert.equal(internals.followupView(row({ waitingReason: 'stopped-without-answer' })).tone, 'warn')
+  assert.equal(internals.followupView(row({ waitingReason: 'made-up' })).key, 'followups.status.waitingUnknown')
+
+  // Input requests win over generic activity regardless of array order.
+  const prioritized = internals.followupView(row({
+    waitingReasons: ['waiting-subagents', 'waiting-queued', 'needs-approval', 'needs-answer'],
+  }))
+  assert.equal(prioritized.key, 'followups.status.needsApproval')
+  assert.equal(internals.pickWaitingReason({ waitingReasons: ['stopped-without-answer', 'waiting-answer'] }), 'waiting-answer')
+
+  const firing = internals.followupView(row({ status: 'firing' }))
+  assert.equal(firing.key, 'followups.status.firing')
+  assert.equal(firing.actions.cancel, false, 'no cancellation after a claim won')
+  assert.equal(firing.actions.openSource, true)
+
+  const started = internals.followupView(row({ status: 'started', newSessionId: 'session-new', promptAcceptedAt: '2026-11-15T07:01:00.000Z' }))
+  assert.equal(started.kind, 'recent')
+  assert.equal(started.key, 'followups.status.started')
+  assert.equal(started.actions.open, true)
+  assert.equal(started.actions.cancel, false)
+  assert.equal(internals.followupView(row({ status: 'started' })).actions.open, false,
+    'no Open button without a concrete new session id')
+
+  const cancelled = internals.followupView(row({ status: 'cancelled' }))
+  assert.equal(cancelled.kind, 'recent')
+  assert.equal(cancelled.key, 'followups.status.cancelled')
+  assert.deepEqual(cancelled.actions, {
+    openSource: false, cancel: false, retry: false, review: false, dismiss: false, open: false,
+  }, 'cancelled rows are history only')
+
+  const failedRetry = internals.followupView(row({ status: 'failed', recoveryAction: 'retry', failureCode: 'persistent' }))
+  assert.equal(failedRetry.actions.retry, true)
+  assert.equal(failedRetry.actions.review, false)
+  assert.equal(failedRetry.actions.dismiss, true)
+  const failedReview = internals.followupView(row({ status: 'failed', recoveryAction: 'review', failureCode: 'ambiguous' }))
+  assert.equal(failedReview.actions.retry, false, 'Review never blindly resends')
+  assert.equal(failedReview.actions.review, true)
+  assert.equal(failedReview.actions.dismiss, true)
+})
+
+test('failure codes map to specific localized copy and unknown errors are bounded', async () => {
+  const internals = await loadInternals()
+  const en = JSON.parse(read('locale/en.json'))
+  const t = translate(en)
+  const row = (failureCode, error, recoveryAction = 'retry') => ({
+    id: 'fu-f',
+    status: 'failed',
+    sourceSessionId: 'source-1',
+    targetWorkspaceId: 'ws-1',
+    text: 'x',
+    failureCode,
+    error,
+    recoveryAction,
+  })
+  const cases = {
+    'source-archived': 'followups.failure.sourceArchived',
+    'source-unavailable': 'followups.failure.sourceMissing',
+    'destination-missing': 'followups.failure.workspaceMissing',
+    'destination-archived': 'followups.failure.promptFailed',
+    'destination-unverified': 'followups.failure.ambiguous',
+    'ownership-ambiguous': 'followups.failure.ambiguous',
+    'prompt-unconfirmed': 'followups.failure.ambiguous',
+    'prompt-rejected': 'followups.failure.promptFailed',
+    'session-create-failed': 'followups.failure.createFailed',
+    'attachments-unavailable': 'followups.failure.attachmentsUnavailable',
+    'source-changed': 'followups.failure.sourceChanged',
+    'internal': 'followups.failure.generic',
+  }
+  for (const [code, key] of Object.entries(cases)) {
+    const view = internals.followupView(row(code, 'raw internal detail'))
+    assert.equal(view.key, key, code + ' maps to ' + key)
+    assert.equal(view.detail, null, 'mapped failure hides raw detail')
+    assert.equal(internals.followupStatusText(t, row(code, 'raw internal detail')), en[key])
+  }
+
+  const raw = 'bad\u0000 detail\n\t' + 'x'.repeat(700)
+  const unknown = internals.followupView(row('brand-new-code', raw))
+  assert.equal(unknown.key, null)
+  assert.equal(unknown.detail.length, 500, 'raw error is bounded to 500 chars')
+  assert.equal(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(unknown.detail), false)
+  assert.equal(unknown.detail.startsWith('bad detail'), true)
+  assert.equal(internals.followupStatusText(t, row('brand-new-code', 'plain failure')), 'plain failure')
+  assert.equal(internals.followupStatusText(t, row('brand-new-code', '   ')), 'The follow-up couldn’t be delivered.')
+  assert.equal(internals.safeBoundError({ message: 'a\r\nb' }), 'a b')
+})
+
+test('preselection requires exactly one nonblank main-view snapshot row and never falls back to most recent', async () => {
+  const internals = await loadInternals()
+  const only = internals.pickPreselectedSession({
+    'session-a': { id: 'session-a', retainedBy: { mainView: 2 }, blank: false },
+    'session-b': { id: 'session-b', retainedBy: { mainView: 0 } },
+  })
+  assert.equal(only, 'session-a')
+
+  assert.equal(internals.pickPreselectedSession({
+    'session-a': { id: 'session-a', retainedBy: { mainView: 1 } },
+    'session-b': { id: 'session-b', retainedBy: { mainView: 1 } },
+  }), null, 'two retained rows are ambiguous')
+  assert.equal(internals.pickPreselectedSession({
+    'session-a': { id: 'session-a', retainedBy: { mainView: 1 }, blank: true },
+  }), null, 'a blank current session opens the picker unselected')
+  assert.equal(internals.pickPreselectedSession({
+    'session-a': { retainedBy: { mainView: 1 } },
+  }), 'session-a', 'the map key is a valid id when the row has none')
+  assert.equal(internals.pickPreselectedSession({
+    'key': { sessionId: 'session-from-row', retainedBy: { mainView: 1 } },
+  }), 'session-from-row')
+  assert.equal(internals.pickPreselectedSession({
+    'recent': { id: 'recent', updatedAt: '2026-11-15T07:00:00.000Z', retainedBy: { mainView: 0 } },
+  }), null, 'most recent is never a silent fallback')
+  assert.equal(internals.pickPreselectedSession(null), null)
+  assert.equal(internals.pickPreselectedSession({}), null)
+})
+
+test('source rows sort newest first, omit blanks from the five latest, and search every eligible row', async () => {
+  const internals = await loadInternals()
+  const en = JSON.parse(read('locale/en.json'))
+  const zh = JSON.parse(read('locale/zh.json'))
+  const t = translate(en)
+  const makeSource = (id, title, minutesAgo, overrides = {}) => ({
+    id,
+    title,
+    shortId: id.slice(-8),
+    workspaceId: 'ws-' + (overrides.workspaceTitle ?? 'shop').toLowerCase(),
+    workspaceTitle: overrides.workspaceTitle ?? 'Shop',
+    workspacePath: overrides.workspacePath ?? 'C:/work/shop',
+    updatedAt: new Date(Date.parse('2026-11-15T08:00:00.000Z') - minutesAgo * 60_000).toISOString(),
+    blank: false,
+    ...overrides,
+  })
+  const items = [
+    makeSource('session-oldest-match', 'Release checklist', 90, { workspaceTitle: 'Docs', workspacePath: 'C:/docs' }),
+    makeSource('session-2', 'Checkout tests', 30, { workspaceTitle: 'Shop', workspacePath: 'C:/work/shop' }),
+    makeSource('session-3', 'Build logs', 25, { workspaceTitle: 'Shop', workspacePath: 'C:/work/shop' }),
+    makeSource('session-4', 'Deploy notes', 20, { workspaceTitle: 'Shop', workspacePath: 'C:/work/shop' }),
+    makeSource('session-5', 'Refactor', 15, { workspaceTitle: 'Shop', workspacePath: 'C:/work/shop' }),
+    makeSource('session-6', 'Review PR', 10, { workspaceTitle: 'Shop', workspacePath: 'C:/work/shop' }),
+    makeSource('session-7', 'Newest title', 5, { workspaceTitle: 'Shop', workspacePath: 'C:/work/shop' }),
+    makeSource('session-blank', '', 1, { blank: true }),
+  ]
+
+  const latest = internals.latestSourceRows(items, 5)
+  assert.deepEqual(latest.map(row => row.id), ['session-7', 'session-6', 'session-5', 'session-4', 'session-3'],
+    'blanks are omitted and ordering follows updatedAt desc')
+  const model = internals.sourceListModel(items, '')
+  assert.equal(model.needsFilter, true, 'more than five eligible rows show the filter')
+  assert.deepEqual(model.rows.map(row => row.id), latest.map(row => row.id))
+  const searched = internals.searchSourceRows(items, 'release')
+  assert.deepEqual(searched.map(row => row.id), ['session-oldest-match'],
+    'search reaches the row outside the latest five')
+  assert.deepEqual(internals.searchSourceRows(items, 'C:/docs').map(row => row.id), ['session-oldest-match'],
+    'workspace path is searchable')
+  assert.deepEqual(internals.searchSourceRows(items, 'session-oldest').map(row => row.id), ['session-oldest-match'],
+    'full and partial IDs are searchable')
+  assert.deepEqual(internals.searchSourceRows(items, 'docs').map(row => row.id), ['session-oldest-match'],
+    'workspace title is searchable')
+  assert.equal(internals.searchSourceRows(items, 'zzz-no-such').length, 0)
+  assert.equal(internals.sourceListModel(items.slice(1, 6), '').needsFilter, false,
+    'five or fewer eligible rows hide the filter')
+  assert.equal(internals.sourceListModel(items.slice(1, 6), 'nothing').rows.length, 0)
+
+  const duplicateTitles = [
+    { id: 'a', title: 'Same', updatedAt: 1 },
+    { id: 'b', title: 'same', updatedAt: 2 },
+    { id: 'c', title: 'Unique', updatedAt: 3 },
+    { id: 'd', title: '', updatedAt: 4 },
+  ]
+  const counts = internals.sourceDuplicateTitles(duplicateTitles)
+  assert.equal(internals.sourceNeedsShortId(duplicateTitles[0], counts), true)
+  assert.equal(internals.sourceNeedsShortId(duplicateTitles[2], counts), false)
+  assert.equal(internals.sourceNeedsShortId(duplicateTitles[3], counts), true, 'missing titles show a short id')
+
+  const workspaces = [
+    { id: 'ws-1', title: 'Shop', path: 'C:/work/shop' },
+    { id: 'ws-2', title: 'Shop', path: 'C:/personal/shop' },
+    { id: 'ws-3', title: 'Docs', path: 'C:/docs' },
+  ]
+  assert.equal(internals.workspaceOptionLabel(workspaces[0], workspaces), 'Shop — C:/work/shop')
+  assert.equal(internals.workspaceOptionLabel(workspaces[2], workspaces), 'Docs', 'unique titles stay short')
+  assert.equal(internals.workspaceTitleIsDuplicate(workspaces, workspaces[0]), true)
+  assert.equal(internals.findWorkspaceById(workspaces, 'ws-2').path, 'C:/personal/shop')
+  const duplicateRow = { workspaceId: 'ws-2', workspaceTitle: 'Shop', workspacePath: 'C:/personal/shop' }
+  assert.equal(internals.sourceWorkspaceLine(t, duplicateRow, workspaces), 'Shop — C:/personal/shop')
+  assert.equal(internals.sourceWorkspaceLine(t, { workspaceId: 'ws-3', workspaceTitle: 'Docs' }, workspaces), 'Docs')
+  assert.equal(internals.sourceWorkspaceLine(t, {}, workspaces), 'No workspace')
+
+  const now = Date.parse('2026-11-15T08:00:00.000Z')
+  assert.equal(internals.relativeTimeText(t, now - 20_000, now, 'en'), 'just now')
+  assert.equal(internals.relativeTimeText(t, now - 2 * 60_000, now, 'en'), '2 min ago')
+  assert.equal(internals.relativeTimeText(t, now - 3 * 3_600_000, now, 'en'), '3 h ago')
+  assert.equal(internals.relativeTimeText(t, now - 2 * 86_400_000, now, 'en'), '2 d ago')
+  assert.equal(internals.relativeTimeText(translate(zh), now - 2 * 60_000, now, 'zh'), '2 分钟前')
+  assert.equal(internals.relativeTimeText(t, 'not-a-date', now, 'en'), '')
+})
+
+test('submit readiness follows source, destination, content and upload states', async () => {
+  const internals = await loadInternals()
+  const workspaces = [
+    { id: 'ws-shop', title: 'Shop', path: 'C:/shop' },
+    { id: 'ws-docs', title: 'Docs', path: 'C:/docs' },
+  ]
+  const source = { id: 'session-1', workspaceId: 'ws-shop', workspaceTitle: 'Shop' }
+  const base = {
+    initializing: false,
+    pickerOpen: false,
+    selected: source,
+    workspaces,
+    destOverride: null,
+    text: 'Review the changes',
+    images: [],
+    files: [],
+    uploads: [],
+  }
+  const ok = internals.followupSubmitState(base)
+  assert.equal(ok.canSubmit, true)
+  assert.equal(ok.destWorkspaceId, 'ws-shop', 'destination defaults to the source workspace')
+  assert.equal(ok.sourceProblem, null)
+  assert.equal(ok.destProblem, null)
+  assert.equal(ok.contentProblem, null)
+  assert.equal(ok.uploadProblem, null)
+
+  assert.equal(internals.followupSubmitState({ ...base, initializing: true }).canSubmit, false)
+  assert.equal(internals.followupSubmitState({ ...base, initializing: true }).canSubmit, false)
+  const openPickerWithPrior = internals.followupSubmitState({ ...base, pickerOpen: true })
+  assert.equal(openPickerWithPrior.canSubmit, false, 'choosing a replacement disables submit')
+  assert.equal(openPickerWithPrior.sourceProblem, 'followups.needSelection')
+  const openPickerEmpty = internals.followupSubmitState({ ...base, pickerOpen: true, selected: null })
+  assert.equal(openPickerEmpty.sourceProblem, 'followups.needSource')
+  assert.equal(internals.followupSubmitState({ ...base, selected: null }).sourceProblem, 'followups.needSource')
+
+  const ungrouped = internals.followupSubmitState({ ...base, selected: { id: 'session-2' } })
+  assert.equal(ungrouped.destProblem, 'followups.destChoose')
+  assert.equal(ungrouped.canSubmit, false, 'ungrouped source never silently falls back')
+  const override = internals.followupSubmitState({ ...base, selected: { id: 'session-2' }, destOverride: 'ws-docs' })
+  assert.equal(override.destWorkspaceId, 'ws-docs')
+  assert.equal(override.canSubmit, true, 'explicit override works for ungrouped source')
+  const overrideWins = internals.followupSubmitState({ ...base, destOverride: 'ws-docs' })
+  assert.equal(overrideWins.destWorkspaceId, 'ws-docs', 'explicit override beats the source workspace')
+  const missingWorkspace = internals.followupSubmitState({ ...base, destOverride: 'ws-gone' })
+  assert.equal(missingWorkspace.destProblem, 'followups.destMissing')
+  assert.equal(missingWorkspace.destWorkspaceId, null)
+  assert.equal(missingWorkspace.canSubmit, false)
+  const sourceMissing = internals.followupSubmitState({ ...base, selected: { id: 's', workspaceId: 'ws-gone' } })
+  assert.equal(sourceMissing.destProblem, 'followups.destMissing')
+
+  const noContent = internals.followupSubmitState({ ...base, text: '   ' })
+  assert.equal(noContent.contentProblem, 'followups.contentEmpty')
+  assert.equal(noContent.canSubmit, false)
+  const imageOnly = internals.followupSubmitState({ ...base, text: '', images: [{ data: 'AAAA', mediaType: 'image/png' }] })
+  assert.equal(imageOnly.canSubmit, true, 'an image alone is content')
+  const fileOnly = internals.followupSubmitState({ ...base, text: '', files: [{ fileId: 'f1', name: 'spec.pdf', bytes: 10 }] })
+  assert.equal(fileOnly.canSubmit, true, 'a valid staged file alone is content')
+  const uploading = internals.followupSubmitState({ ...base, uploads: [{ localId: 'u1', state: 'uploading' }] })
+  assert.equal(uploading.uploadProblem, 'followups.uploadsPending')
+  assert.equal(uploading.canSubmit, false, 'pending upload blocks submit')
+  const failedUpload = internals.followupSubmitState({ ...base, uploads: [{ localId: 'u2', state: 'failed' }] })
+  assert.equal(failedUpload.uploadProblem, 'followups.uploadsPending')
+  assert.equal(failedUpload.canSubmit, false, 'failed upload blocks submit')
+  const failedOnlyNoText = internals.followupSubmitState({
+    ...base, text: '', uploads: [{ localId: 'u2', state: 'failed' }],
+  })
+  assert.equal(failedOnlyNoText.contentProblem, 'followups.contentEmpty')
+  assert.equal(failedOnlyNoText.canSubmit, false)
+  const expired = internals.followupSubmitState({
+    ...base, files: [{ fileId: 'f1', expired: true }],
+  })
+  assert.equal(expired.uploadProblem, 'followups.attachmentsExpired')
+  assert.equal(expired.canSubmit, false)
+  const expiredWithText = internals.followupSubmitState({
+    ...base, files: [{ fileId: 'f1', expired: true }],
+  })
+  assert.equal(expiredWithText.uploadProblem, 'followups.attachmentsExpired')
+  assert.equal(expiredWithText.canSubmit, false, 'expired files block even when text exists')
+
+  const payload = internals.followupCreatePayload({
+    id: 'draft-uuid',
+    sourceSessionId: 'session-1',
+    targetWorkspaceId: 'ws-shop',
+    text: '',
+    images: [
+      { data: 'AAAA', mediaType: 'image/png', name: 'shot.png', preview: 'data:image/png;base64,AAAA', bytes: 3 },
+      { data: 'BBBB', mediaType: 'image/jpeg' },
+    ],
+    files: [
+      { fileId: 'f-good', name: 'a.pdf', bytes: 12 },
+      { fileId: 'f-expired', expired: true },
+      { fileId: '' },
+    ],
+    timeZone: 'Asia/Hong_Kong',
+  })
+  assert.deepEqual(payload, {
+    id: 'draft-uuid',
+    sourceSessionId: 'session-1',
+    targetWorkspaceId: 'ws-shop',
+    text: '',
+    images: [
+      { data: 'AAAA', mediaType: 'image/png', name: 'shot.png' },
+      { data: 'BBBB', mediaType: 'image/jpeg' },
+    ],
+    fileIds: ['f-good'],
+    timeZone: 'Asia/Hong_Kong',
+  })
+})
+
+test('draft ids are UUID v4 shaped and clear-history copy reports actual counts and partial failures', async () => {
+  const internals = await loadInternals()
+  const a = internals.mintDraftId()
+  const b = internals.mintDraftId()
+  assert.match(a, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.notEqual(a, b)
+
+  const en = translate(JSON.parse(read('locale/en.json')))
+  assert.equal(internals.clearHistoryNotice(en, 0, 0, 0), 'Nothing clearable was left.')
+  assert.equal(internals.clearHistoryNotice(en, 1, 0, 0), 'Cleared 1 finished entry')
+  assert.equal(internals.clearHistoryNotice(en, 2, 1, 0), 'Cleared 2 finished entries · Cleared 1 finished follow-up')
+  assert.equal(internals.clearHistoryNotice(en, 0, 3, 2),
+    'Cleared 3 finished follow-ups 2 follow-ups couldn’t be cleared.')
+})
+
+test('auto-open decision requires every guard and returns the concrete session id only when all hold', async () => {
+  const internals = await loadInternals()
+  const row = { id: 'fu-1', status: 'started', newSessionId: 'session-new' }
+  const intent = { id: 'fu-1', scopeKey: 'all' }
+  const base = {
+    intent,
+    row,
+    unchangedScope: true,
+    focused: true,
+    visible: true,
+    activePanelId: internals.panelId,
+    hasDialog: false,
+    hasDraft: false,
+    activeInput: false,
+    pendingAction: false,
+    canNavigate: true,
+  }
+  const allowed = internals.autoOpenDecision(base)
+  assert.equal(allowed.open, true)
+  assert.equal(allowed.sessionId, 'session-new')
+  const flips = [
+    ['unchangedScope', false],
+    ['focused', false],
+    ['visible', false],
+    ['activePanelId', 'other-panel'],
+    ['hasDialog', true],
+    ['hasDraft', true],
+    ['activeInput', true],
+    ['pendingAction', true],
+    ['canNavigate', false],
+  ]
+  for (const [field, value] of flips) {
+    const decision = internals.autoOpenDecision({ ...base, [field]: value })
+    assert.equal(decision.open, false, field + ' must block automatic navigation')
+    assert.equal(decision.sessionId, null)
+    assert.equal(decision.checks[field === 'activePanelId' ? 'panelActive' : field === 'hasDialog' ? 'noDialogOrDraft' : field === 'hasDraft' ? 'noDialogOrDraft' : field === 'activeInput' ? 'noActiveInput' : field === 'pendingAction' ? 'noPendingAction' : field], false)
+  }
+  assert.equal(internals.autoOpenDecision({ ...base, row: { ...row, status: 'firing' } }).open, false)
+  assert.equal(internals.autoOpenDecision({ ...base, row: { ...row, newSessionId: '' } }).open, false)
+  assert.equal(internals.autoOpenDecision({ ...base, intent: { id: 'other', scopeKey: 'all' } }).open, false)
+  assert.equal(internals.autoOpenDecision({ ...base, intent: null }).open, false)
+})
+
+test('follow-up cards render routes, previews, attachment counts, status lines and state-appropriate actions', async () => {
+  const internals = await loadInternals()
+  const en = JSON.parse(read('locale/en.json'))
+  const t = translate(en)
+  const makeRow = (overrides) => ({
+    id: 'fu-1',
+    status: 'waiting',
+    waitingReason: 'waiting-subagents',
+    sourceSessionId: 'session-source',
+    sourceTitle: 'Fix checkout tests',
+    sourceShortId: 'source',
+    targetWorkspaceId: 'ws-shop',
+    targetWorkspaceTitle: 'Shop',
+    text: 'Review the checkout changes.\nRun the tests.\nThird line hidden.',
+    imageCount: 0,
+    fileCount: 0,
+    createdAt: '2026-11-15T07:00:00.000Z',
+    updatedAt: '2026-11-15T07:00:01.000Z',
+    ...overrides,
+  })
+  const renderCard = (row, props = {}) => {
+    const calls = []
+    const card = internals.FollowupCard({
+      t,
+      row,
+      busy: false,
+      confirming: false,
+      canNavigate: true,
+      onOpenSource: target => calls.push(['source', target.id]),
+      onAskCancel: target => calls.push(['askCancel', target.id]),
+      onKeepWaiting: () => calls.push(['keep']),
+      onCancel: target => calls.push(['cancel', target.id]),
+      onRetry: target => calls.push(['retry', target.id]),
+      onReview: target => calls.push(['review', target.id]),
+      onDismiss: target => calls.push(['dismiss', target.id]),
+      onOpenSession: target => calls.push(['open', target.newSessionId]),
+      ...props,
+    })
+    return { card, calls, nodes: nodesOf(card) }
+  }
+  const textOf = node => (Array.isArray(node.children) ? node.children : [node.children])
+    .flatMap(child => (typeof child === 'string' ? [child] : []))
+
+  const waiting = renderCard(makeRow({}))
+  const sourceButton = waiting.nodes.find(node => node.type === 'button' && node.props.className === 'dsm-fu-source-btn')
+  assert.ok(sourceButton !== undefined)
+  assert.deepEqual(sourceButton.children, ['Fix checkout tests'])
+  assert.equal(sourceButton.props['aria-label'], en['followups.openSourceAria'].replace('{title}', 'Fix checkout tests'))
+  sourceButton.props.onClick()
+  assert.deepEqual(waiting.calls, [['source', 'fu-1']])
+  assert.ok(waiting.nodes.some(node => typeof node.children?.[0] === 'string'
+    && node.children[0].includes('Review the checkout changes.')), 'preview starts with message')
+  assert.ok(waiting.nodes.some(node => node.children?.[0] === 'Waiting for subagents'), 'localized status line')
+  const cancelButton = waiting.nodes.find(node => node.type === 'button' && node.children?.[0] === 'Cancel')
+  assert.ok(cancelButton !== undefined)
+  cancelButton.props.onClick()
+  assert.deepEqual(waiting.calls[1], ['askCancel', 'fu-1'])
+
+  const confirming = renderCard(makeRow({}), { confirming: true })
+  const keep = confirming.nodes.find(node => node.type === 'button' && node.children?.[0] === 'Keep waiting')
+  const cancelFollowup = confirming.nodes.find(node => node.type === 'button' && node.children?.[0] === 'Cancel follow-up')
+  assert.ok(keep !== undefined && cancelFollowup !== undefined)
+  keep.props.onClick()
+  cancelFollowup.props.onClick()
+  assert.deepEqual(confirming.calls, [['keep'], ['cancel', 'fu-1']])
+
+  const firing = renderCard(makeRow({ status: 'firing' }))
+  assert.equal(firing.nodes.some(node => node.type === 'button' && ['Cancel', 'Keep waiting', 'Cancel follow-up'].includes(node.children?.[0])), false,
+    'firing has no cancel control')
+  assert.ok(firing.nodes.some(node => node.children?.[0] === en['followups.status.firing']))
+
+  const failedRetry = renderCard(makeRow({ status: 'failed', failureCode: 'source-unavailable', error: 'gone', recoveryAction: 'retry' }))
+  const retry = failedRetry.nodes.find(node => node.type === 'button' && node.children?.[0] === 'Retry')
+  const dismiss = failedRetry.nodes.find(node => node.type === 'button' && node.children?.[0] === 'Dismiss')
+  assert.ok(retry !== undefined && dismiss !== undefined)
+  assert.equal(failedRetry.nodes.some(node => node.children?.[0] === 'Review'), false)
+  assert.equal(failedRetry.nodes.some(node => node.children?.[0] === en['followups.failure.sourceMissing']), true)
+  retry.props.onClick()
+  dismiss.props.onClick()
+  assert.deepEqual(failedRetry.calls, [['retry', 'fu-1'], ['dismiss', 'fu-1']])
+
+  const failedReview = renderCard(makeRow({ status: 'failed', failureCode: 'ownership-ambiguous', error: 'x', recoveryAction: 'review', newSessionId: 'session-new' }))
+  const review = failedReview.nodes.find(node => node.type === 'button' && node.children?.[0] === 'Review')
+  assert.ok(review !== undefined)
+  assert.equal(failedReview.nodes.some(node => node.type === 'button' && node.children?.[0] === 'Retry'), false)
+  review.props.onClick()
+  assert.deepEqual(failedReview.calls, [['review', 'fu-1']])
+
+  const attached = renderCard(makeRow({
+    text: '',
+    attachments: ['tests.log', 'diff.patch'],
+    imageCount: 1,
+    fileCount: 2,
+  }))
+  assert.ok(attached.nodes.some(node => node.children?.[0] === 'tests.log, diff.patch · 1 image'),
+    'attachment-only preview names files and image count')
+  assert.ok(attached.nodes.some(node => node.props?.className === 'dsm-fu-attach-count'
+    || (node.props?.className === 'dsm-fu-meta' && nodesOf(node).some(child => child.children?.includes?.('3 attachments')))),
+  'card shows a small attachment count')
+
+  const started = renderCard(makeRow({ status: 'started', newSessionId: 'session-new', promptAcceptedAt: '2026-11-15T07:02:00.000Z' }), { canNavigate: true })
+  const openButton = started.nodes.find(node => node.type === 'button' && node.children?.[0] === 'Open')
+  assert.ok(openButton !== undefined)
+  openButton.props.onClick()
+  assert.deepEqual(started.calls[0], ['open', 'session-new'])
+  assert.ok(started.nodes.some(node => node.children?.[0] === en['followups.status.started']))
+
+  const startedNoNav = renderCard(makeRow({ status: 'started', newSessionId: 'session-new' }), { canNavigate: false })
+  const copyButton = startedNoNav.nodes.find(node => node.type === 'button' && node.children?.[0] === 'Copy session ID')
+  assert.ok(copyButton !== undefined, 'without navigation the action becomes Copy session ID')
+  assert.ok(startedNoNav.nodes.some(node => node.type === 'code' && node.children?.[0] === 'session-new'))
+  assert.equal(startedNoNav.nodes.some(node => node.children?.[0] === 'Open'), false)
+
+  const cancelled = renderCard(makeRow({ status: 'cancelled' }))
+  assert.equal(cancelled.nodes.some(node => node.type === 'button' && node.props.className === 'dsm-fu-source-btn'), false,
+    'cancelled history rows have no source action')
+  assert.equal(cancelled.nodes.some(node => node.type === 'button'), false, 'cancelled rows are history only')
+  assert.ok(cancelled.nodes.some(node => node.children?.[0] === en['followups.status.cancelled']))
+})
+
+// ---------------------------------------------------------------- client test harness
+
+/**
+ * Minimal hooks runtime for exercising the stateful dialog/page components in
+ * Node without React installed. It preserves hook slots by call order, stores
+ * state/refs/memos, runs effects after each render (with dependency checks and
+ * cleanups), and lets a test rerender deterministically after async responses.
+ */
+function createHookHarness() {
+  const instances = new Map()
+  let current = null
+  let pending = []
+  let lastComponent = null
+  let lastProps = null
+  let tree = null
+
+  const sameDeps = (a, b) => Array.isArray(a) && Array.isArray(b)
+    && a.length === b.length && a.every((value, index) => Object.is(value, b[index]))
+
+  const react = {
+    createElement: fakeReact.createElement,
+    Fragment: 'Fragment',
+    useState(initial) {
+      if (current === null || current.static === true) {
+        return [typeof initial === 'function' ? initial() : initial, noop]
+      }
+      const inst = current
+      const index = inst.cursor++
+      if (!(index in inst.states)) inst.states[index] = typeof initial === 'function' ? initial() : initial
+      const set = (updater) => {
+        const previous = inst.states[index]
+        const next = typeof updater === 'function' ? updater(previous) : updater
+        if (Object.is(previous, next)) return
+        inst.states[index] = next
+        inst.dirty = true
+      }
+      return [inst.states[index], set]
+    },
+    useRef(initial) {
+      if (current === null || current.static === true) return { current: initial }
+      const index = current.cursor++
+      if (!(index in current.refs)) current.refs[index] = { current: initial }
+      return current.refs[index]
+    },
+    useMemo(factory, deps) {
+      if (current === null || current.static === true) return factory()
+      const index = current.cursor++
+      const previous = current.memos[index]
+      if (previous !== undefined && deps !== undefined && sameDeps(previous.deps, deps)) return previous.value
+      const value = factory()
+      current.memos[index] = { value, deps }
+      return value
+    },
+    useCallback(fn, deps) {
+      if (current === null || current.static === true) return fn
+      const index = current.cursor++
+      const previous = current.memos[index]
+      if (previous !== undefined && sameDeps(previous.deps, deps)) return previous.value
+      current.memos[index] = { value: fn, deps }
+      return fn
+    },
+    useId() {
+      if (current === null || current.static === true) return ':static:'
+      const index = current.cursor++
+      if (current.ids[index] === undefined) current.ids[index] = ':h' + String(current.id) + '-' + String(index) + ':'
+      return current.ids[index]
+    },
+    useEffect(fn, deps) {
+      if (current === null || current.static === true) return
+      const inst = current
+      const index = inst.cursor++
+      const previous = inst.effects[index]
+      if (previous !== undefined && deps !== undefined && sameDeps(previous.deps, deps)) return
+      inst.effects[index] = { fn, deps, cleanup: previous?.cleanup }
+      pending.push({ inst, index })
+    },
+    useSyncExternalStore(subscribe, getSnapshot) {
+      if (current === null || current.static === true) return getSnapshot()
+      current.cursor += 1
+      return getSnapshot()
+    },
+  }
+
+  const runEffects = () => {
+    const queue = pending
+    pending = []
+    for (const { inst, index } of queue) {
+      const effect = inst.effects[index]
+      if (typeof effect.cleanup === 'function') {
+        try {
+          effect.cleanup()
+        } catch {
+          // ignore cleanup errors while a test tears down
+        }
+        effect.cleanup = undefined
+      }
+      const cleanup = effect.fn()
+      effect.cleanup = typeof cleanup === 'function' ? cleanup : undefined
+    }
+  }
+
+  const renderLoop = (props) => {
+    let inst = instances.get('root')
+    if (inst === undefined) {
+      inst = { id: instances.size + 1, cursor: 0, states: [], refs: [], memos: [], effects: [], ids: [], stores: [], dirty: true, static: false }
+      instances.set('root', inst)
+    }
+    inst.cursor = 0
+    pending = []
+    current = inst
+    try {
+      tree = lastComponent(props)
+    } finally {
+      current = null
+    }
+    runEffects()
+    let rounds = 0
+    while (inst.dirty && rounds < 15) {
+      inst.dirty = false
+      inst.cursor = 0
+      pending = []
+      current = inst
+      try {
+        tree = lastComponent(props)
+      } finally {
+        current = null
+      }
+      runEffects()
+      rounds += 1
+    }
+    return tree
+  }
+
+  return {
+    react,
+    mount(component, props) {
+      lastComponent = component
+      lastProps = props
+      return renderLoop(props)
+    },
+    rerender(props) {
+      if (props !== undefined) lastProps = props
+      return renderLoop(lastProps)
+    },
+    get tree() {
+      return tree
+    },
+    unmount() {
+      for (const inst of instances.values()) {
+        for (const effect of inst.effects) {
+          if (effect !== undefined && typeof effect.cleanup === 'function') {
+            try {
+              effect.cleanup()
+            } catch {
+              // ignore cleanup errors while a test tears down
+            }
+            effect.cleanup = undefined
+          }
+        }
+      }
+      instances.clear()
+      current = null
+    },
+  }
+}
+
+const flatText = (node) => {
+  if (node === null || node === undefined || node === false || node === true) return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(flatText).join('')
+  if (typeof node === 'object') return flatText(node.children)
+  return ''
+}
+
+const expandedText = root => nodesOf(root).map(node => flatText(node.children)).join(' ')
+
+const nodesByClass = (root, className) => nodesOf(root).filter(node => {
+  const value = node.props?.className
+  return typeof value === 'string' && value.split(/\s+/).includes(className)
+})
+
+const findButtonByText = (root, text) => nodesOf(root).find(node => node.type === 'button' && flatText(node.children).includes(text))
+
+const findNodeByText = (root, text) => nodesOf(root).find(node => flatText(node.children).includes(text) && typeof node.type === 'string')
+
+const findElementOfType = (root, type) => {
+  const found = []
+  const walk = (node) => {
+    if (node === null || node === undefined) return
+    if (Array.isArray(node)) {
+      for (const child of node) walk(child)
+      return
+    }
+    if (typeof node !== 'object') return
+    if (node.type === type) {
+      found.push(node)
+      return
+    }
+    walk(node.children)
+  }
+  walk(root)
+  return found[0] ?? null
+}
+
+/** Install browser-ish globals and capture listeners so tests can fire them. */
+function installBrowserEnv() {
+  const previous = {
+    document: Object.getOwnPropertyDescriptor(globalThis, 'document'),
+    window: Object.getOwnPropertyDescriptor(globalThis, 'window'),
+    fetch: Object.getOwnPropertyDescriptor(globalThis, 'fetch'),
+    FileReader: Object.getOwnPropertyDescriptor(globalThis, 'FileReader'),
+    XMLHttpRequest: Object.getOwnPropertyDescriptor(globalThis, 'XMLHttpRequest'),
+    navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
+  }
+  const listeners = { window: new Map(), document: new Map() }
+  const add = (bucket, name, fn) => {
+    if (!listeners[bucket].has(name)) listeners[bucket].set(name, [])
+    listeners[bucket].get(name).push(fn)
+  }
+  const remove = (bucket, name, fn) => {
+    const list = listeners[bucket].get(name) ?? []
+    listeners[bucket].set(name, list.filter(item => item !== fn))
+  }
+  const dispatch = (bucket, name, event = {}) => {
+    for (const fn of [...(listeners[bucket].get(name) ?? [])]) fn(event)
+  }
+  const documentObject = {
+    activeElement: null,
+    body: {},
+    documentElement: { getAttribute: () => 'en' },
+    visibilityState: 'visible',
+    hasFocus: () => true,
+    addEventListener: (name, fn) => add('document', name, fn),
+    removeEventListener: (name, fn) => remove('document', name, fn),
+    querySelectorAll: () => [],
+  }
+  const windowObject = {
+    innerHeight: 800,
+    addEventListener: (name, fn) => add('window', name, fn),
+    removeEventListener: (name, fn) => remove('window', name, fn),
+  }
+  globalThis.document = documentObject
+  globalThis.window = windowObject
+  return {
+    document: documentObject,
+    window: windowObject,
+    dispatchWindow: (name, event) => dispatch('window', name, event),
+    dispatchDocument: (name, event) => dispatch('document', name, event),
+    listenerCount: (bucket, name) => (listeners[bucket].get(name) ?? []).length,
+    restore() {
+      for (const [name, descriptor] of Object.entries(previous)) {
+        if (descriptor === undefined) delete globalThis[name]
+        else Object.defineProperty(globalThis, name, descriptor)
+      }
+    },
+  }
+}
+
+const okEnvelope = value => ({ ok: true, value })
+const errorEnvelope = (code, extra = {}) => ({ ok: false, error: { code, message: code, ...extra } })
+
+/** Stub `fetch` and record each call with parsed JSON body. */
+function installFetch(handler) {
+  const calls = []
+  const previous = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    let body
+    if (typeof init.body === 'string') {
+      try {
+        body = JSON.parse(init.body)
+      } catch {
+        body = init.body
+      }
+    }
+    const call = { url: String(url), method: init.method ?? 'GET', body, init }
+    calls.push(call)
+    const result = await handler(call)
+    const status = typeof result?.status === 'number' ? result.status : 200
+    const payload = result !== null && typeof result === 'object' && 'body' in result && 'status' in result
+      ? result.body
+      : result
+    return { status, json: async () => payload }
+  }
+  return {
+    calls,
+    restore() {
+      globalThis.fetch = previous
+    },
+  }
+}
+
+function applyHarnessPlugin(plugin, services = {}) {
+  const registrations = []
+  const en = JSON.parse(read('locale/en.json'))
+  const ctx = {
+    effect: () => noop,
+    locale: { register: () => noop, bind: () => translate(en) },
+    slots: {
+      inject(_name, factory) {
+        factory()
+      },
+      register(entry, component) {
+        registrations.push({ entry, component })
+        return noop
+      },
+    },
+    inject(names, callback) {
+      const scope = { effect: () => noop }
+      if (names.includes('shortcuts')) scope.shortcuts = { register: () => noop }
+      if (names.includes('sessions')) scope.sessions = services.sessions ?? { scope: () => undefined }
+      if (names.includes('layout')) scope.layout = services.layout
+      if (names.includes('uiWorkspace')) scope.uiWorkspace = services.uiWorkspace
+      if (names.includes('modelDirectories')) scope.modelDirectories = undefined
+      return callback(scope)
+    },
+    get: () => undefined,
+  }
+  plugin.apply(ctx)
+  return { registrations, en }
+}
+
+const tick = () => new Promise(resolve => setImmediate(resolve))
+
+async function flushAsync(hooks, rounds = 3) {
+  for (let index = 0; index < rounds; index += 1) await tick()
+  return hooks.rerender()
+}
+
+function deferred() {
+  let resolve
+  let reject
+  const promise = new Promise((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+test('timing hints use the exact master wording, including busy falling back to unknown', async () => {
+  const internals = await loadInternals()
+  const en = translate(JSON.parse(read('locale/en.json')))
+  assert.equal(internals.timingHintKey('already-answered'), 'followups.timing.alreadyAnswered')
+  assert.equal(internals.timingHintKey('empty'), 'followups.timing.empty')
+  assert.equal(internals.timingHintKey('stopped'), 'followups.timing.stopped')
+  assert.equal(internals.timingHintKey('unknown'), 'followups.timing.unknown')
+  assert.equal(internals.timingHintKey('busy'), 'followups.timing.unknown', 'busy never promises immediate start')
+  assert.equal(internals.timingHintKey('made-up'), 'followups.timing.unknown')
+  assert.equal(en('followups.timing.alreadyAnswered'), 'Already answered. The new session may start in a few seconds.')
+  assert.equal(en('followups.timing.empty'), 'Waiting for this session’s first answer.')
+  assert.equal(en('followups.timing.stopped'), 'Waiting for a successful reply.')
+  assert.equal(en('followups.timing.unknown'), 'If this session has finished, the new one can start right away.')
+})
+
+const dialogWorkspaces = [
+  { id: 'ws-shop', title: 'Shop', path: 'C:/work/shop' },
+  { id: 'ws-docs', title: 'Docs', path: 'C:/docs' },
+  { id: 'ws-other', title: 'Other', path: 'C:/other' },
+]
+
+const dialogSource = (id, title, minutesAgo, workspaceId, overrides = {}) => ({
+  id,
+  title,
+  shortId: id.slice(-8),
+  workspaceId,
+  workspaceTitle: dialogWorkspaces.find(workspace => workspace.id === workspaceId)?.title ?? '',
+  workspacePath: dialogWorkspaces.find(workspace => workspace.id === workspaceId)?.path ?? '',
+  updatedAt: new Date(Date.parse('2026-11-15T08:00:00.000Z') - minutesAgo * 60_000).toISOString(),
+  blank: false,
+  ...overrides,
+})
+
+async function setupDialog(options = {}) {
+  const hooks = createHookHarness()
+  const plugin = await loadBundle({ react: hooks.react })
+  const env = installBrowserEnv()
+  if (typeof options.setupEnv === 'function') options.setupEnv(env)
+  const en = JSON.parse(read('locale/en.json'))
+  const t = translate(en)
+  const closed = []
+  const created = []
+  const handler = options.handler ?? (async () => okEnvelope({
+    items: [],
+    workspaces: dialogWorkspaces,
+    now: Date.parse('2026-11-15T08:00:00.000Z'),
+    totalEligible: 0,
+  }))
+  const fetchStub = installFetch(handler)
+  const sessions = {
+    list: { getSnapshot: () => ({ byId: options.byId ?? {} }) },
+    scope: () => undefined,
+  }
+  const applied = applyHarnessPlugin(plugin, { sessions, ...(options.services ?? {}) })
+  const internals = plugin.__internals
+  const props = {
+    t,
+    zone: options.zone ?? 'UTC',
+    locale: 'en',
+    onClose: () => closed.push(true),
+    onCreated: (row, info) => created.push([row, info]),
+  }
+  const tree = hooks.mount(internals.FollowupDialog, props)
+  const cleanup = () => {
+    hooks.unmount()
+    fetchStub.restore()
+    env.restore()
+  }
+  return { hooks, plugin, internals, env, fetchStub, applied, en, t, props, tree, closed, created, cleanup }
+}
+
+test('dialog common path: loading, full search, selection, timing, workspace follow/override, draft preservation and locked submit', async () => {
+  const sources = [
+    dialogSource('row-1', 'Fix checkout tests', 2, 'ws-shop'),
+    dialogSource('row-2', 'Review release notes', 5, 'ws-other'),
+    dialogSource('row-3', 'Deploy notes', 7, 'ws-shop'),
+    dialogSource('row-4', 'Build logs', 9, 'ws-docs'),
+    dialogSource('row-5', 'Refactor plan', 11, 'ws-shop'),
+    dialogSource('row-6', 'Oldest docs session', 40, 'ws-docs'),
+    dialogSource('row-7', 'Another old one', 50, 'ws-shop'),
+    dialogSource('row-blank', '', 1, 'ws-shop', { blank: true }),
+  ]
+  const createDeferred = deferred()
+  const createBodies = []
+  const { hooks, internals, fetchStub, en, t, created, closed, tree: firstTree, cleanup } = await setupDialog({
+    handler: async (call) => {
+      if (call.url.includes('/followups/sources?sessionId=')) {
+        const id = decodeURIComponent(call.url.split('sessionId=')[1])
+        const row = sources.find(item => item.id === id)
+        return okEnvelope({
+          items: sources,
+          workspaces: dialogWorkspaces,
+          now: Date.parse('2026-11-15T08:00:00.000Z'),
+          totalEligible: sources.length,
+          selected: row,
+          timing: id === 'row-2' ? 'stopped' : 'already-answered',
+        })
+      }
+      if (call.url.endsWith('/followups/sources')) {
+        return okEnvelope({
+          items: sources,
+          workspaces: dialogWorkspaces,
+          now: Date.parse('2026-11-15T08:00:00.000Z'),
+          totalEligible: sources.length,
+        })
+      }
+      if (call.url.endsWith('/followups/create')) {
+        createBodies.push(call.body)
+        return createDeferred.promise
+      }
+      throw new Error('unexpected URL ' + call.url)
+    },
+  })
+  try {
+    assert.ok(findNodeByText(firstTree, 'Loading…'), 'loading state shows before the source list arrives')
+    assert.equal(nodesByClass(firstTree, 'dsm-fu-option').length, 0)
+    const listCalls = () => fetchStub.calls.filter(call => call.url.endsWith('/followups/sources')).length
+    assert.equal(listCalls(), 1, 'dialog open fetches the source list fresh')
+
+    let tree = await flushAsync(hooks)
+    const options = () => nodesOf(tree).filter(node => node.props?.role === 'option')
+    assert.equal(options().length, 5, 'only five latest nonblank sessions show')
+    assert.equal(options().some(node => flatText(node.children).includes('Another old one')), false)
+    assert.ok(nodesOf(tree).some(node => node.type === 'input' && node.props.type === 'search'),
+      'more than five eligible sessions reveal the search field')
+
+    const filter = nodesOf(tree).find(node => node.type === 'input' && node.props.type === 'search')
+    filter.props.onChange({ target: { value: 'oldest docs' } })
+    tree = hooks.rerender()
+    assert.equal(options().length, 1, 'search reaches rows beyond the latest five')
+    assert.ok(flatText(options()[0].children).includes('Oldest docs session'))
+    filter.props.onChange({ target: { value: 'nothing-like-this' } })
+    tree = hooks.rerender()
+    assert.equal(options().length, 0)
+    assert.ok(findNodeByText(tree, en['followups.noMatches']))
+    // Find a different input node after the render tree changed.
+    nodesOf(tree).find(node => node.type === 'input' && node.props.type === 'search')
+      .props.onChange({ target: { value: '' } })
+    tree = hooks.rerender()
+    assert.equal(options().length, 5)
+
+    options()[0].props.onClick()
+    tree = hooks.rerender()
+    assert.equal(nodesByClass(tree, 'dsm-fu-picker').length, 0, 'selecting collapses the picker')
+    assert.ok(nodesByClass(tree, 'dsm-fu-source-title').some(node => flatText(node.children).includes('Fix checkout tests')))
+    assert.equal(findButtonByText(tree, 'Change') !== undefined, true)
+    const destSelect = () => nodesOf(tree).find(node => node.type === 'select')
+    assert.equal(destSelect().props.value, 'ws-shop', 'destination defaults to the source workspace')
+    assert.ok(nodesOf(destSelect()).some(node => node.type === 'option' && flatText(node.children) === 'Shop'))
+    assert.ok(nodesOf(destSelect()).some(node => node.type === 'option' && flatText(node.children) === 'Docs'))
+
+    tree = await flushAsync(hooks)
+    assert.ok(findNodeByText(tree, en['followups.timing.alreadyAnswered']),
+      'timing hint comes from the fresh source lookup')
+
+    const textarea = () => nodesOf(tree).find(node => node.type === 'textarea')
+    textarea().props.onChange({ target: { value: 'Review the checkout changes.' } })
+    tree = hooks.rerender()
+    assert.equal(textarea().props.value, 'Review the checkout changes.')
+
+    // Choose a destination override explicitly, then change the source again.
+    destSelect().props.onChange({ target: { value: 'ws-docs' } })
+    tree = hooks.rerender()
+    assert.equal(destSelect().props.value, 'ws-docs')
+    findButtonByText(tree, 'Change').props.onClick()
+    tree = hooks.rerender()
+    assert.equal(nodesByClass(tree, 'dsm-fu-option').length, 5)
+    options().find(node => flatText(node.children).includes('Review release notes')).props.onClick()
+    tree = hooks.rerender()
+    assert.ok(nodesByClass(tree, 'dsm-fu-source-title').some(node => flatText(node.children).includes('Review release notes')))
+    assert.equal(destSelect().props.value, 'ws-docs', 'explicit destination override survives source changes')
+    assert.equal(textarea().props.value, 'Review the checkout changes.', 'message survives source changes')
+    tree = await flushAsync(hooks)
+    assert.ok(findNodeByText(tree, en['followups.timing.stopped']))
+
+    // With override cleared, destination follows the new source again.
+    destSelect().props.onChange({ target: { value: '' } })
+    tree = hooks.rerender()
+    assert.equal(destSelect().props.value, 'ws-other', 'destination follows a source with no override')
+    destSelect().props.onChange({ target: { value: 'ws-docs' } })
+    tree = hooks.rerender()
+
+    const submitButton = () => nodesOf(tree).find(node => node.type === 'button' && String(node.props.className).includes('dsm-fu-submit'))
+    assert.equal(submitButton().props.disabled, false)
+    submitButton().props.onClick()
+    submitButton().props.onClick()
+    await tick()
+    assert.equal(createBodies.length, 1, 'duplicate submit is locked synchronously')
+    assert.match(createBodies[0].id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    assert.equal(createBodies[0].sourceSessionId, 'row-2')
+    assert.equal(createBodies[0].targetWorkspaceId, 'ws-docs')
+    assert.equal(createBodies[0].text, 'Review the checkout changes.')
+    assert.deepEqual(createBodies[0].images, [])
+    assert.deepEqual(createBodies[0].fileIds, [])
+    assert.equal(createBodies[0].timeZone, 'UTC')
+    tree = hooks.rerender()
+    assert.equal(submitButton().props.disabled, true)
+    assert.ok(flatText(submitButton().children).includes(en['followups.queuing']))
+
+    const createdRow = {
+      id: 'fu-created',
+      status: 'waiting',
+      sourceSessionId: 'row-2',
+      sourceTitle: 'Review release notes',
+      sourceShortId: 'row-2',
+      targetWorkspaceId: 'ws-docs',
+      targetWorkspaceTitle: 'Docs',
+      targetWorkspacePath: 'C:/docs',
+      text: 'Review the checkout changes.',
+      imageCount: 0,
+      fileCount: 0,
+      createdAt: '2026-11-15T08:00:00.000Z',
+      updatedAt: '2026-11-15T08:00:01.000Z',
+      attempts: 0,
+    }
+    createDeferred.resolve(okEnvelope({ followup: createdRow }))
+    await flushAsync(hooks)
+    assert.equal(created.length, 1)
+    assert.equal(created[0][0].id, 'fu-created')
+    assert.equal(created[0][1].workspaceId, 'ws-docs')
+    assert.equal(created[0][1].workspaceTitle, 'Docs')
+    assert.deepEqual(closed, [])
+  } finally {
+    cleanup()
+  }
+})
+
+test('preselection validates the unique current session through the Host and otherwise opens the picker unselected', async () => {
+  // 1. Unique current nonblank root validates and collapses to the source card.
+  {
+    const current = dialogSource('cur', 'Fix checkout tests', 1, 'ws-shop')
+    const other = dialogSource('other', 'Other chat', 2, 'ws-docs')
+    const sources = [current, other]
+    const createBodies = []
+    const selectedRow = { ...current }
+    const setup = await setupDialog({
+      byId: {
+        cur: { id: 'cur', retainedBy: { mainView: 1 }, blank: false },
+        other: { id: 'other', retainedBy: { mainView: 0 } },
+      },
+      handler: async (call) => {
+        if (call.url.includes('/followups/sources?sessionId=')) {
+          assert.equal(call.url.split('sessionId=')[1], 'cur')
+          return okEnvelope({
+            items: sources, workspaces: dialogWorkspaces, now: Date.parse('2026-11-15T08:00:00.000Z'), totalEligible: 2,
+            selected: current, timing: 'stopped',
+          })
+        }
+        if (call.url.endsWith('/followups/sources')) {
+          return okEnvelope({ items: sources, workspaces: dialogWorkspaces, now: Date.parse('2026-11-15T08:00:00.000Z'), totalEligible: 2 })
+        }
+        if (call.url.endsWith('/followups/create')) {
+          createBodies.push(call.body)
+          return okEnvelope({ followup: { id: 'fu-new', status: 'waiting', sourceSessionId: 'cur', targetWorkspaceId: 'ws-shop', text: call.body.text } })
+        }
+        throw new Error('unexpected ' + call.url)
+      },
+    })
+    try {
+      assert.ok(findNodeByText(setup.tree, setup.en['followups.checkingCurrent']),
+        'the dialog shows a loading source state while validating')
+      assert.equal(nodesByClass(setup.tree, 'dsm-fu-option').length, 0)
+      let tree = await flushAsync(setup.hooks)
+      assert.ok(nodesByClass(tree, 'dsm-fu-source-title').some(node => flatText(node.children).includes('Fix checkout tests')))
+      assert.equal(nodesByClass(tree, 'dsm-fu-picker').length, 0, 'a validated current root stays collapsed')
+      assert.ok(findNodeByText(tree, setup.en['followups.timing.stopped']))
+      const dest = nodesOf(tree).find(node => node.type === 'select')
+      assert.equal(dest.props.value, 'ws-shop')
+      const textarea = nodesOf(tree).find(node => node.type === 'textarea')
+      textarea.props.onChange({ target: { value: 'Review it' } })
+      tree = setup.hooks.rerender()
+      nodesOf(tree).find(node => node.type === 'button' && String(node.props.className).includes('dsm-fu-submit')).props.onClick()
+      await flushAsync(setup.hooks)
+      assert.equal(createBodies.length, 1)
+      assert.equal(createBodies[0].sourceSessionId, 'cur')
+      assert.equal(createBodies[0].targetWorkspaceId, 'ws-shop')
+      assert.equal(setup.created.length, 1)
+      assert.equal(setup.created[0][0].id, 'fu-new')
+      assert.equal(setup.created[0][1].workspaceTitle, 'Shop')
+    } finally {
+      setup.cleanup()
+    }
+  }
+
+  // 2. Fresh Host validation rejects a now-blank root: unselected picker.
+  {
+    const blankCurrent = dialogSource('cur', '', 1, 'ws-shop', { blank: true })
+    const other = dialogSource('other', 'Other chat', 2, 'ws-docs')
+    const setup = await setupDialog({
+      byId: { cur: { id: 'cur', retainedBy: { mainView: 1 } } },
+      handler: async (call) => {
+        if (call.url.includes('/followups/sources?sessionId=')) {
+          return okEnvelope({
+            items: [blankCurrent, other], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 2,
+            selected: blankCurrent, timing: 'empty',
+          })
+        }
+        return okEnvelope({ items: [blankCurrent, other], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 2 })
+      },
+    })
+    try {
+      let tree = await flushAsync(setup.hooks)
+      assert.equal(nodesByClass(tree, 'dsm-fu-picker').length, 1, 'invalid current root opens the picker')
+      assert.equal(nodesByClass(tree, 'dsm-fu-source-title').length, 0, 'no source is selected silently')
+      assert.equal(nodesOf(tree).filter(node => node.props?.role === 'option').length, 1,
+        'blank rows are omitted from latest results')
+      assert.ok(findNodeByText(tree, setup.en['followups.needSource']))
+      assert.equal(nodesOf(tree).find(node => String(node.props?.className).includes('dsm-fu-submit')).props.disabled, true)
+      // The blank root can still be resolved explicitly from Session ID mode.
+      findButtonByText(tree, setup.en['followups.tabId']).props.onClick()
+      tree = setup.hooks.rerender()
+      const idInput = nodesOf(tree).find(node => node.type === 'input' && node.props.type === 'text')
+      idInput.props.onChange({ target: { value: 'cur' } })
+      tree = await flushAsync(setup.hooks)
+      assert.ok(findNodeByText(tree, setup.en['followups.blankSession']))
+      assert.ok(findNodeByText(tree, setup.en['followups.timing.empty']))
+      findButtonByText(tree, setup.en['followups.idUse']).props.onClick()
+      tree = setup.hooks.rerender()
+      assert.equal(nodesByClass(tree, 'dsm-fu-picker').length, 0)
+      assert.ok(nodesByClass(tree, 'dsm-fu-source-title').some(node => flatText(node.children).includes(setup.en['followups.blankSession'])))
+    } finally {
+      setup.cleanup()
+    }
+  }
+
+  // 3. Missing or ambiguous main-view rows never trigger a candidate lookup.
+  for (const byId of [
+    {},
+    {
+      a: { id: 'a', retainedBy: { mainView: 1 } },
+      b: { id: 'b', retainedBy: { mainView: 2 } },
+    },
+  ]) {
+    const setup = await setupDialog({
+      byId,
+      handler: async (call) => {
+        if (call.url.includes('?sessionId=')) throw new Error('candidate lookup must not run')
+        return okEnvelope({
+          items: [dialogSource('a', 'Alpha', 1, 'ws-shop')],
+          workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 1,
+        })
+      },
+    })
+    try {
+      const tree = await flushAsync(setup.hooks)
+      assert.equal(nodesByClass(tree, 'dsm-fu-picker').length, 1)
+      assert.equal(nodesByClass(tree, 'dsm-fu-option').length, 1)
+      assert.equal(nodesByClass(tree, 'dsm-fu-source-title').length, 0)
+    } finally {
+      setup.cleanup()
+    }
+  }
+})
+
+test('Session ID lookup survives a failed list, ignores stale answers, keeps selection until chosen, and supports blank roots', async () => {
+  const older = dialogSource('old', 'Older session', 30, 'ws-shop')
+  const newer = dialogSource('new', 'Newer session', 2, 'ws-docs')
+  const blank = dialogSource('blank', '', 1, 'ws-shop', { blank: true })
+  const deferredOld = deferred()
+  const deferredNew = deferred()
+  let listAttempts = 0
+  const setup = await setupDialog({
+    handler: async (call) => {
+      if (call.url.includes('/followups/sources?sessionId=')) {
+        const id = decodeURIComponent(call.url.split('sessionId=')[1])
+        if (id === 'old') return deferredOld.promise
+        if (id === 'new') return deferredNew.promise
+        if (id === 'arch') return errorEnvelope('archived-session')
+        if (id === 'blank') {
+          return okEnvelope({
+            items: [newer, older], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 2,
+            selected: blank, timing: 'empty',
+          })
+        }
+        return errorEnvelope('unknown-session')
+      }
+      if (call.url.endsWith('/followups/sources')) {
+        listAttempts += 1
+        if (listAttempts === 1) return errorEnvelope('internal')
+        return okEnvelope({
+          items: [newer, older], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 2,
+        })
+      }
+      throw new Error('unexpected ' + call.url)
+    },
+  })
+  try {
+    let tree = await flushAsync(setup.hooks)
+    assert.ok(findNodeByText(tree, setup.en['followups.sessionsError']), 'a failed list says it failed')
+    assert.equal(findNodeByText(tree, setup.en['followups.noSessions']), undefined, 'a failed list is not empty')
+    assert.ok(findButtonByText(tree, setup.en['followups.retryLoad']), 'failed list offers Retry')
+
+    findButtonByText(tree, setup.en['followups.tabId']).props.onClick()
+    tree = setup.hooks.rerender()
+    assert.ok(nodesOf(tree).some(node => node.type === 'label' && flatText(node.children) === setup.en['followups.idLabel']))
+    const idInput = () => nodesOf(tree).find(node => node.type === 'input' && node.props.type === 'text')
+    idInput().props.onChange({ target: { value: '  old  ' } })
+    tree = setup.hooks.rerender()
+    assert.ok(findNodeByText(tree, setup.en['followups.idLoading']))
+    assert.equal(nodesOf(tree).find(node => String(node.props?.className).includes('dsm-fu-submit')).props.disabled, true)
+    idInput().props.onChange({ target: { value: 'new' } })
+    tree = setup.hooks.rerender()
+    deferredNew.resolve(okEnvelope({
+      workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 2,
+      selected: newer, timing: 'empty',
+    }))
+    tree = await flushAsync(setup.hooks)
+    assert.ok(nodesByClass(tree, 'dsm-fu-preview-card').some(node => flatText(node.children).includes('Newer session')))
+    assert.ok(nodesByClass(tree, 'dsm-fu-preview-card').some(node => flatText(node.children).includes('Docs')))
+    assert.ok(findNodeByText(tree, setup.en['followups.timing.empty']))
+    assert.equal(nodesOf(tree).find(node => String(node.props?.className).includes('dsm-fu-submit')).props.disabled, true,
+      'preview alone does not select the source')
+    // The older lookup resolves later and must not replace the preview.
+    deferredOld.resolve(okEnvelope({
+      workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 2,
+      selected: older, timing: 'already-answered',
+    }))
+    tree = await flushAsync(setup.hooks)
+    assert.ok(nodesByClass(tree, 'dsm-fu-preview-card').some(node => flatText(node.children).includes('Newer session')))
+    assert.equal(flatText(tree).includes('Older session'), false, 'stale lookup cannot replace the preview')
+
+    findButtonByText(tree, setup.en['followups.idUse']).props.onClick()
+    tree = setup.hooks.rerender()
+    assert.equal(nodesByClass(tree, 'dsm-fu-picker').length, 0)
+    assert.ok(nodesByClass(tree, 'dsm-fu-source-title').some(node => flatText(node.children).includes('Newer session')))
+    assert.equal(nodesOf(tree).find(node => node.type === 'select').props.value, 'ws-docs',
+      'workspaces from the independent lookup make the destination usable after list failure')
+
+    const textarea = () => nodesOf(tree).find(node => node.type === 'textarea')
+    textarea().props.onChange({ target: { value: 'Keep me' } })
+    tree = setup.hooks.rerender()
+    textarea().props.onChange({ target: { value: 'Keep me' } })
+
+    // Reopen the picker; latest list is still the failed one, but Retry works.
+    findButtonByText(tree, setup.en['followups.change']).props.onClick()
+    tree = setup.hooks.rerender()
+    findButtonByText(tree, setup.en['followups.retryLoad']).props.onClick()
+    tree = await flushAsync(setup.hooks)
+    assert.equal(nodesByClass(tree, 'dsm-fu-option').length, 2, 'Retry reloads the source list')
+
+    // Archived IDs stay visible inline and block nothing in the draft.
+    findButtonByText(tree, setup.en['followups.tabId']).props.onClick()
+    tree = setup.hooks.rerender()
+    nodesOf(tree).find(node => node.type === 'input' && node.props.type === 'text')
+      .props.onChange({ target: { value: 'arch' } })
+    tree = await flushAsync(setup.hooks)
+    assert.ok(findNodeByText(tree, setup.en['followups.sourceError.archivedSession']))
+    assert.ok(nodesByClass(tree, 'dsm-fu-picker').length === 1, 'invalid replacement keeps submit blocked')
+
+    // Blank root can be selected explicitly by ID.
+    nodesOf(tree).find(node => node.type === 'input' && node.props.type === 'text')
+      .props.onChange({ target: { value: 'blank' } })
+    tree = await flushAsync(setup.hooks)
+    assert.ok(findNodeByText(tree, setup.en['followups.blankSession']))
+    findButtonByText(tree, setup.en['followups.idUse']).props.onClick()
+    tree = setup.hooks.rerender()
+    assert.ok(nodesByClass(tree, 'dsm-fu-source-title').some(node => flatText(node.children).includes(setup.en['followups.blankSession'])))
+    assert.equal(textarea().props.value, 'Keep me', 'source changes preserve the typed message')
+    assert.equal(nodesOf(tree).find(node => node.type === 'select').props.value, 'ws-shop')
+  } finally {
+    setup.cleanup()
+  }
+})
+
+test('picker keyboard navigation, Escape precedence, and dirty discard confirmation', async () => {
+  const sources = Array.from({ length: 6 }, (_, index) => dialogSource(
+    'k-' + String(index + 1),
+    'Keyboard session ' + String(index + 1),
+    index + 1,
+    index % 2 === 0 ? 'ws-shop' : 'ws-docs',
+  ))
+  const setup = await setupDialog({
+    handler: async (call) => {
+      if (call.url.includes('?sessionId=')) {
+        const id = decodeURIComponent(call.url.split('sessionId=')[1])
+        const row = sources.find(item => item.id === id)
+        return okEnvelope({ items: sources, workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 6, selected: row, timing: 'already-answered' })
+      }
+      return okEnvelope({ items: sources, workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 6 })
+    },
+  })
+  try {
+    let tree = await flushAsync(setup.hooks)
+    const picker = () => nodesByClass(tree, 'dsm-fu-picker')[0]
+    const activeOption = () => nodesByClass(tree, 'dsm-fu-option-active')[0]
+    const optionTitles = () => nodesByClass(tree, 'dsm-fu-option').map(node => flatText(node.children))
+    assert.equal(optionTitles()[0].startsWith('Keyboard session 1'), true, 'newest eligible row is first')
+    assert.equal(nodesOf(tree).find(node => node.props?.role === 'listbox').props['aria-activedescendant'],
+      activeOption().props.id)
+
+    const key = (name, tagName = 'DIV') => {
+      picker().props.onKeyDown({ key: name, target: { tagName }, preventDefault: noop, stopPropagation: noop })
+      tree = setup.hooks.rerender()
+    }
+    key('ArrowDown')
+    assert.equal(flatText(activeOption().children).startsWith('Keyboard session 2'), true)
+    key('ArrowDown')
+    assert.equal(flatText(activeOption().children).startsWith('Keyboard session 3'), true)
+    key('ArrowUp')
+    assert.equal(flatText(activeOption().children).startsWith('Keyboard session 2'), true)
+    key('End')
+    assert.equal(flatText(activeOption().children).startsWith('Keyboard session 5'), true, 'list shows five latest')
+    key('Home')
+    assert.equal(flatText(activeOption().children).startsWith('Keyboard session 1'), true)
+    key(' Enter '.trim())
+    assert.equal(nodesByClass(tree, 'dsm-fu-picker').length, 0, 'Enter selects the active option')
+    assert.ok(nodesByClass(tree, 'dsm-fu-source-title').some(node => flatText(node.children).includes('Keyboard session 1')))
+
+    // Filter searches all six (the sixth is outside the visible five) and Enter selects.
+    findButtonByText(tree, setup.en['followups.change']).props.onClick()
+    tree = setup.hooks.rerender()
+    const filterInput = () => nodesOf(tree).find(node => node.type === 'input' && node.props.type === 'search')
+    filterInput().props.onChange({ target: { value: 'Keyboard session 6' } })
+    tree = setup.hooks.rerender()
+    assert.equal(nodesByClass(tree, 'dsm-fu-option').length, 1)
+    assert.equal(flatText(nodesByClass(tree, 'dsm-fu-option')[0].children).includes('Keyboard session 6'), true)
+    key(' Enter '.trim(), 'INPUT')
+    assert.equal(nodesByClass(tree, 'dsm-fu-picker').length, 0)
+    assert.ok(nodesByClass(tree, 'dsm-fu-source-title').some(node => flatText(node.children).includes('Keyboard session 6')))
+
+    // Escape in the picker returns to the prior selection instead of closing.
+    const textarea = () => nodesOf(tree).find(node => node.type === 'textarea')
+    assert.equal(textarea().props.onKeyDown, undefined, 'textarea lets Enter insert a newline')
+    textarea().props.onChange({ target: { value: 'A draft in progress' } })
+    tree = setup.hooks.rerender()
+    findButtonByText(tree, setup.en['followups.change']).props.onClick()
+    tree = setup.hooks.rerender()
+    assert.equal(nodesByClass(tree, 'dsm-fu-picker').length, 1)
+    const escape = () => {
+      const dialog = nodesByClass(tree, 'dsm-dialog')[0]
+      dialog.props.onKeyDown({ key: 'Escape', preventDefault: noop, stopPropagation: noop })
+      tree = setup.hooks.rerender()
+    }
+    escape()
+    assert.equal(nodesByClass(tree, 'dsm-fu-picker').length, 0)
+    assert.ok(nodesByClass(tree, 'dsm-fu-source-title').some(node => flatText(node.children).includes('Keyboard session 6')))
+    assert.equal(textarea().props.value, 'A draft in progress', 'Escape in picker keeps the draft')
+    assert.equal(setup.closed.length, 0)
+
+    // Dirty close asks first; Escape inside the confirmation only cancels it.
+    const closeButton = () => nodesOf(tree).find(node => node.type === 'button' && node.props['aria-label'] === setup.en['dialog.close'])
+    closeButton().props.onClick()
+    tree = setup.hooks.rerender()
+    assert.ok(findNodeByText(tree, setup.en['followups.discardTitle']))
+    escape()
+    assert.equal(findNodeByText(tree, setup.en['followups.discardTitle']), undefined, 'Escape closes the innermost confirm')
+    assert.equal(textarea().props.value, 'A draft in progress')
+    closeButton().props.onClick()
+    tree = setup.hooks.rerender()
+    findButtonByText(tree, setup.en['followups.discardNo']).props.onClick()
+    tree = setup.hooks.rerender()
+    assert.equal(findNodeByText(tree, setup.en['followups.discardTitle']), undefined)
+    assert.equal(textarea().props.value, 'A draft in progress', 'Keep editing preserves the draft')
+    closeButton().props.onClick()
+    tree = setup.hooks.rerender()
+    findButtonByText(tree, setup.en['followups.discardYes']).props.onClick()
+    tree = setup.hooks.rerender()
+    assert.equal(setup.closed.length, 1, 'Discard closes the dialog')
+  } finally {
+    setup.cleanup()
+  }
+})
+
+test('failed saves keep the full draft, explain the localized reason, and reuse the draft id only while unchanged', async () => {
+  const source = dialogSource('row-1', 'Fix checkout tests', 1, 'ws-shop')
+  const attempts = []
+  let outcome = 0
+  const setup = await setupDialog({
+    handler: async (call) => {
+      if (call.url.includes('?sessionId=')) {
+        return okEnvelope({ items: [source], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 1, selected: source, timing: 'already-answered' })
+      }
+      if (call.url.endsWith('/followups/sources')) {
+        return okEnvelope({ items: [source], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 1 })
+      }
+      if (call.url.endsWith('/followups/create')) {
+        attempts.push(call.body)
+        outcome += 1
+        if (outcome === 1) return errorEnvelope('too-many-pending')
+        if (outcome === 2) return errorEnvelope('internal')
+        return okEnvelope({ followup: { id: 'fu-ok', status: 'waiting', sourceSessionId: 'row-1', targetWorkspaceId: 'ws-shop', text: call.body.text } })
+      }
+      throw new Error('unexpected ' + call.url)
+    },
+  })
+  try {
+    let tree = await flushAsync(setup.hooks)
+    nodesByClass(tree, 'dsm-fu-option')[0].props.onClick()
+    tree = setup.hooks.rerender()
+    let textarea = () => nodesOf(tree).find(node => node.type === 'textarea')
+    textarea().props.onChange({ target: { value: 'Hello' } })
+    tree = setup.hooks.rerender()
+    const submit = () => nodesOf(tree).find(node => node.type === 'button' && String(node.props.className).includes('dsm-fu-submit'))
+    submit().props.onClick()
+    tree = await flushAsync(setup.hooks)
+    assert.ok(findNodeByText(tree, setup.en['followups.error.tooManyPending']), 'specific Host error is localized')
+    assert.equal(textarea().props.value, 'Hello')
+    assert.equal(submit().props.disabled, false)
+    assert.equal(setup.created.length, 0)
+
+    // Retry without edits reuses the same draft UUID.
+    submit().props.onClick()
+    tree = await flushAsync(setup.hooks)
+    assert.equal(attempts.length, 2)
+    assert.equal(attempts[1].id, attempts[0].id, 'unchanged retry reuses the draft id')
+    assert.ok(findNodeByText(tree, setup.en['followups.error.generic']))
+    assert.equal(textarea().props.value, 'Hello', 'failed save keeps the message')
+    assert.equal(nodesOf(tree).find(node => node.type === 'select').props.value, 'ws-shop', 'failed save keeps the destination')
+
+    // Editing invalidates the id; the next submit uses a fresh UUID and succeeds.
+    textarea().props.onChange({ target: { value: 'Hello, edited' } })
+    tree = setup.hooks.rerender()
+    assert.equal(findNodeByText(tree, setup.en['followups.error.generic']), undefined, 'editing clears the stale failure')
+    submit().props.onClick()
+    tree = await flushAsync(setup.hooks)
+    assert.equal(attempts.length, 3)
+    assert.notEqual(attempts[2].id, attempts[0].id)
+    assert.equal(attempts[2].text, 'Hello, edited')
+    assert.equal(setup.created.length, 1)
+  } finally {
+    setup.cleanup()
+  }
+})
+
+test('attachments: image-only via attach/paste/drop submits, pending/failed uploads block, retry/remove and expired files recover', async () => {
+  // Image-only path: attach an image, drop another, paste a third, then submit with empty text.
+  {
+    const source = dialogSource('row-1', 'Fix checkout tests', 1, 'ws-shop')
+    const createBodies = []
+    const setup = await setupDialog({
+      setupEnv: () => {
+        globalThis.FileReader = class FakeFileReader {
+          readAsDataURL(file) {
+            this.result = file.dataUrl
+            if (typeof this.onload === 'function') this.onload()
+          }
+        }
+      },
+      handler: async (call) => {
+        if (call.url.includes('?sessionId=')) {
+          return okEnvelope({ items: [source], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 1, selected: source, timing: 'already-answered' })
+        }
+        if (call.url.endsWith('/followups/sources')) {
+          return okEnvelope({ items: [source], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 1 })
+        }
+        if (call.url.endsWith('/followups/create')) {
+          createBodies.push(call.body)
+          return okEnvelope({ followup: { id: 'fu-img', status: 'waiting', sourceSessionId: 'row-1', targetWorkspaceId: 'ws-shop', text: '' } })
+        }
+        throw new Error('unexpected ' + call.url)
+      },
+    })
+    try {
+      let tree = await flushAsync(setup.hooks)
+      nodesByClass(tree, 'dsm-fu-option')[0].props.onClick()
+      tree = setup.hooks.rerender()
+      const fileInput = () => nodesOf(tree).find(node => node.type === 'input' && node.props.type === 'file')
+      assert.ok(fileInput() !== undefined, 'Attach exposes a file input')
+      assert.ok(findButtonByText(tree, setup.en['followups.attach']), 'Attach sits beside the message label')
+      fileInput().props.onChange({
+        target: {
+          files: [{ name: 'shot.png', type: 'image/png', size: 120, dataUrl: 'data:image/png;base64,QUFBQQ==' }],
+          value: '',
+        },
+      })
+      tree = await flushAsync(setup.hooks)
+      assert.equal(nodesByClass(tree, 'dsm-attach-thumb').length, 1)
+      const dialog = () => nodesByClass(tree, 'dsm-dialog')[0]
+      dialog().props.onDrop({
+        preventDefault: noop,
+        dataTransfer: {
+          files: [{ name: 'drop.png', type: 'image/png', size: 80, dataUrl: 'data:image/png;base64,QkJCQg==' }],
+          types: ['Files'],
+        },
+      })
+      tree = await flushAsync(setup.hooks)
+      dialog().props.onPaste({
+        preventDefault: noop,
+        clipboardData: {
+          files: [{ name: 'paste.jpg', type: 'image/jpeg', size: 60, dataUrl: 'data:image/jpeg;base64,Q0NDQw==' }],
+        },
+      })
+      tree = await flushAsync(setup.hooks)
+      assert.equal(nodesByClass(tree, 'dsm-attach-thumb').length, 3, 'attach, drop and paste all stage images')
+      const textarea = nodesOf(tree).find(node => node.type === 'textarea')
+      assert.equal(textarea.props.value, '')
+      assert.ok(findNodeByText(tree, setup.en['followups.historyNotCopied']))
+      const submit = () => nodesOf(tree).find(node => node.type === 'button' && String(node.props.className).includes('dsm-fu-submit'))
+      assert.equal(submit().props.disabled, false, 'one valid attachment suffices without text')
+      submit().props.onClick()
+      tree = await flushAsync(setup.hooks)
+      assert.equal(createBodies.length, 1)
+      assert.equal(createBodies[0].text, '')
+      assert.deepEqual(createBodies[0].images, [
+        { data: 'QUFBQQ==', mediaType: 'image/png', name: 'shot.png' },
+        { data: 'QkJCQg==', mediaType: 'image/png', name: 'drop.png' },
+        { data: 'Q0NDQw==', mediaType: 'image/jpeg', name: 'paste.jpg' },
+      ])
+      assert.deepEqual(createBodies[0].fileIds, [])
+      assert.equal(setup.created.length, 1)
+    } finally {
+      setup.cleanup()
+    }
+  }
+
+  // Staged file path: pending blocks, failure allows retry/remove, expiry blocks until removed.
+  {
+    const source = dialogSource('row-1', 'Fix checkout tests', 1, 'ws-shop')
+    const instances = []
+    class FakeXHR {
+      constructor() {
+        this.upload = {}
+        this.status = 0
+        this.responseText = ''
+        instances.push(this)
+      }
+      open(method, url) {
+        this.method = method
+        this.url = url
+      }
+      send(file) {
+        this.file = file
+      }
+      respond(payload) {
+        this.status = 200
+        this.responseText = JSON.stringify(payload)
+        if (typeof this.onload === 'function') this.onload()
+      }
+      progress(value) {
+        if (typeof this.upload.onprogress === 'function') {
+          this.upload.onprogress({ lengthComputable: true, loaded: value, total: 1 })
+        }
+      }
+    }
+    const createBodies = []
+    let createAttempt = 0
+    const setup = await setupDialog({
+      setupEnv: () => {
+        globalThis.XMLHttpRequest = FakeXHR
+      },
+      handler: async (call) => {
+        if (call.url.includes('?sessionId=')) {
+          return okEnvelope({ items: [source], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 1, selected: source, timing: 'already-answered' })
+        }
+        if (call.url.endsWith('/followups/sources')) {
+          return okEnvelope({ items: [source], workspaces: dialogWorkspaces, now: Date.now(), totalEligible: 1 })
+        }
+        if (call.url.endsWith('/followups/create')) {
+          createAttempt += 1
+          createBodies.push(call.body)
+          if (createAttempt === 1) return errorEnvelope('unknown-file')
+          return okEnvelope({ followup: { id: 'fu-file', status: 'waiting', sourceSessionId: 'row-1', targetWorkspaceId: 'ws-shop', text: call.body.text } })
+        }
+        throw new Error('unexpected ' + call.url)
+      },
+    })
+    try {
+      let tree = await flushAsync(setup.hooks)
+      nodesByClass(tree, 'dsm-fu-option')[0].props.onClick()
+      tree = setup.hooks.rerender()
+      const textarea = () => nodesOf(tree).find(node => node.type === 'textarea')
+      textarea().props.onChange({ target: { value: 'Send report' } })
+      tree = setup.hooks.rerender()
+      const attach = (file) => {
+        nodesOf(tree).find(node => node.type === 'input' && node.props.type === 'file')
+          .props.onChange({ target: { files: [file], value: '' } })
+      }
+      const submit = () => nodesOf(tree).find(node => node.type === 'button' && String(node.props.className).includes('dsm-fu-submit'))
+      const chip = text => nodesByClass(tree, 'dsm-attach').find(node => flatText(node.children).includes(text))
+      const removeIn = text => nodesOf(chip(text)).find(node => node.type === 'button' && String(node.props.className).includes('dsm-attach-remove'))
+
+      // Removing a pending upload ignores its late success.
+      attach({ name: 'temp.txt', type: 'text/plain', size: 5 })
+      tree = setup.hooks.rerender()
+      assert.equal(instances.length, 1)
+      assert.equal(instances[0].url, '/api/dsh-scheduled-message/upload?name=temp.txt')
+      assert.equal(instances[0].method, 'POST')
+      assert.equal(submit().props.disabled, true, 'pending upload blocks submit even with text')
+      removeIn('temp.txt').props.onClick()
+      tree = setup.hooks.rerender()
+      assert.equal(chip('temp.txt'), undefined)
+      instances[0].respond({ ok: true, value: { fileId: 'temp-file', name: 'temp.txt', bytes: 5 } })
+      tree = await flushAsync(setup.hooks)
+      assert.equal(chip('temp.txt'), undefined, 'removed upload never attaches later')
+      assert.equal(submit().props.disabled, false)
+
+      attach({ name: 'report.pdf', type: 'application/pdf', size: 42 })
+      tree = setup.hooks.rerender()
+      assert.equal(instances.length, 2)
+      assert.ok(findNodeByText(tree, setup.en['editor.uploading']))
+      assert.ok(findNodeByText(tree, setup.en['followups.uploadsPending']))
+      assert.equal(submit().props.disabled, true)
+      instances[1].progress(0.5)
+      tree = setup.hooks.rerender()
+      instances[1].respond({ ok: false, error: { code: 'internal', message: 'fail' } })
+      tree = await flushAsync(setup.hooks)
+      assert.ok(findNodeByText(tree, setup.en['editor.uploadFailed']))
+      assert.ok(findButtonByText(tree, setup.en['panel.retry']), 'failed upload offers Retry')
+      assert.equal(submit().props.disabled, true, 'failed upload blocks submit')
+
+      findButtonByText(tree, setup.en['panel.retry']).props.onClick()
+      tree = setup.hooks.rerender()
+      assert.equal(instances.length, 3, 'retry starts a fresh upload')
+      instances[2].respond({ ok: true, value: { fileId: 'file-1', name: 'report.pdf', bytes: 42 } })
+      tree = await flushAsync(setup.hooks)
+      assert.ok(chip('report.pdf'))
+      assert.equal(submit().props.disabled, false)
+
+      // Create reports an expired staged file: draft stays, file is marked expired and blocks.
+      submit().props.onClick()
+      tree = await flushAsync(setup.hooks)
+      assert.equal(createBodies.length, 1)
+      assert.deepEqual(createBodies[0].fileIds, ['file-1'])
+      assert.ok(findNodeByText(tree, setup.en['followups.error.unknownFile']))
+      assert.ok(findNodeByText(tree, setup.en['followups.attachmentsExpired']))
+      assert.ok(chip('report.pdf') && flatText(chip('report.pdf').children).includes(setup.en['followups.attachmentExpiredChip']))
+      assert.equal(submit().props.disabled, true, 'expired file blocks retry until removed')
+      assert.equal(textarea().props.value, 'Send report', 'draft text survives failed save')
+      removeIn('report.pdf').props.onClick()
+      tree = setup.hooks.rerender()
+      assert.equal(chip('report.pdf'), undefined)
+      assert.equal(submit().props.disabled, false)
+      submit().props.onClick()
+      tree = await flushAsync(setup.hooks)
+      assert.equal(createBodies.length, 2)
+      assert.deepEqual(createBodies[1].fileIds, [])
+      assert.notEqual(createBodies[1].id, createBodies[0].id)
+      assert.equal(setup.created.length, 1)
+    } finally {
+      setup.cleanup()
+    }
+  }
+})
+
+const makeFollowupRow = (overrides = {}) => ({
+  id: 'fu-1',
+  status: 'waiting',
+  waitingReason: 'waiting-subagents',
+  sourceSessionId: 'source-1',
+  sourceTitle: 'Fix checkout tests',
+  sourceShortId: 'source-1',
+  targetWorkspaceId: 'ws-shop',
+  targetWorkspaceTitle: 'Shop',
+  targetWorkspacePath: 'C:/work/shop',
+  text: 'Review the checkout changes in this workspace. Run the tests and list any remaining failures.',
+  imageCount: 0,
+  fileCount: 0,
+  createdAt: '2026-11-15T07:00:00.000Z',
+  updatedAt: '2026-11-15T07:00:01.000Z',
+  attempts: 0,
+  ...overrides,
+})
+
+async function setupPage(options = {}) {
+  const hooks = createHookHarness()
+  const plugin = await loadBundle({ react: hooks.react })
+  const env = installBrowserEnv()
+  if (typeof options.setupEnv === 'function') options.setupEnv(env)
+  const en = JSON.parse(read('locale/en.json'))
+  const t = translate(en)
+  const internals = plugin.__internals
+  Object.assign(internals.allState, {
+    items: [], nowMs: 0, loading: false, loaded: false, error: null, finished: 0,
+  })
+  Object.assign(internals.followupState, {
+    items: [], pending: 0, clearable: 0, loaded: false, loading: false, error: null,
+    scope: { kind: 'all' }, nowMs: 0,
+  })
+  const opened = []
+  const panelListeners = new Set()
+  const layoutState = { activePanelId: internals.panelId }
+  const panelInfo = options.panelInfo ?? {
+    getSnapshot: () => ({ activePanelId: layoutState.activePanelId }),
+    subscribe: (listener) => {
+      panelListeners.add(listener)
+      return () => panelListeners.delete(listener)
+    },
+  }
+  const layout = Object.prototype.hasOwnProperty.call(options, 'layout')
+    ? options.layout
+    : {
+      selectPanel: (id) => {
+        layoutState.activePanelId = id
+        for (const listener of [...panelListeners]) listener()
+      },
+      panelInfo,
+    }
+  const uiWorkspace = Object.prototype.hasOwnProperty.call(options, 'uiWorkspace')
+    ? options.uiWorkspace
+    : { openSession: (id) => { opened.push(id) } }
+  const sessions = {
+    list: { getSnapshot: () => ({ byId: options.byId ?? {} }) },
+    scope: () => undefined,
+  }
+  const targets = options.targets ?? [
+    {
+      id: 'ws-shop',
+      title: 'Shop',
+      path: 'C:/work/shop',
+      sessions: [
+        { id: 'source-1', label: 'Fix checkout tests' },
+        { id: 'source-2', label: 'Other chat' },
+      ],
+    },
+    { id: 'ws-docs', title: 'Docs', path: 'C:/docs', sessions: [] },
+  ]
+  const now = Date.parse('2026-11-15T08:00:00.000Z')
+  const state = {
+    followupRows: (options.followupRows ?? []).map(row => ({ ...row })),
+    followupError: null,
+    followupGate: null,
+    allItems: options.allItems ?? [],
+    allFinished: options.allFinished ?? 0,
+    followupListUrls: [],
+    actionCalls: [],
+    clearCalls: [],
+    createCalls: [],
+  }
+  const pendingCount = rows => rows.filter(row => row.status === 'waiting' || row.status === 'firing').length
+  const clearableCount = rows => rows.filter(row => row.status === 'started' || row.status === 'cancelled').length
+  const fetchStub = installFetch(async (call) => {
+    const url = call.url
+    if (url.includes('/list-all')) {
+      return okEnvelope({ items: state.allItems, finished: state.allFinished, now })
+    }
+    if (url.endsWith('/targets')) return okEnvelope({ workspaces: targets })
+    if (url.endsWith('/repeating')) return okEnvelope({ available: false, items: [] })
+    if (url.includes('/followups/list')) {
+      state.followupListUrls.push(url)
+      if (state.followupGate !== null) await state.followupGate
+      if (state.followupError !== null) return state.followupError
+      const match = /[?&]workspaceId=([^&]+)/.exec(url)
+      const workspaceId = match === null ? null : decodeURIComponent(match[1])
+      const rows = workspaceId === null
+        ? state.followupRows
+        : state.followupRows.filter(row => row.targetWorkspaceId === workspaceId)
+      return okEnvelope({
+        items: rows,
+        pending: pendingCount(rows),
+        clearable: clearableCount(rows),
+        scope: workspaceId === null ? 'all' : 'workspace',
+        now,
+      })
+    }
+    const actionMatch = /\/followups\/(cancel|retry|dismiss)$/.exec(url)
+    if (actionMatch !== null) {
+      state.actionCalls.push({ action: actionMatch[1], body: call.body })
+      if (typeof options.onAction === 'function') return options.onAction(actionMatch[1], call, state)
+      return okEnvelope({ followup: null })
+    }
+    if (url.includes('/clear-history')) {
+      state.clearCalls.push({ url, body: call.body })
+      if (typeof options.onClear === 'function') return options.onClear(call, state)
+      return okEnvelope({ removed: 0, followupsRemoved: 0 })
+    }
+    if (url.endsWith('/followups/create')) {
+      state.createCalls.push(call.body)
+      if (typeof options.onCreate === 'function') return options.onCreate(call, state)
+      return okEnvelope({ followup: null })
+    }
+    throw new Error('unexpected page fetch ' + url)
+  })
+  const applied = applyHarnessPlugin(plugin, { layout, uiWorkspace, sessions })
+  if (options.rememberSource !== false) internals.rememberOpenSession(options.openSessionId ?? 'source-1')
+  const pageComponent = applied.registrations.find(item => item.entry.name === 'main').component
+  const pageProps = { t }
+  hooks.mount(pageComponent, pageProps)
+  const settle = async () => {
+    for (let index = 0; index < 5; index += 1) {
+      await tick()
+      hooks.rerender()
+    }
+    return hooks.tree
+  }
+  const cleanup = () => {
+    try {
+      hooks.unmount()
+    } finally {
+      fetchStub.restore()
+      env.restore()
+    }
+  }
+  return {
+    hooks,
+    plugin,
+    internals,
+    env,
+    en,
+    t,
+    fetchStub,
+    applied,
+    pageComponent,
+    pageProps,
+    state,
+    targets,
+    opened,
+    layoutState,
+    panelListeners,
+    settle,
+    cleanup,
+    get tree() {
+      return hooks.tree
+    },
+    setPanelActive(id) {
+      layoutState.activePanelId = id
+      for (const listener of [...panelListeners]) listener()
+    },
+  }
+}
+
+function pageQueueFollowup(page, row, info) {
+  let tree = page.tree
+  const queueButton = findButtonByText(tree, page.en['followups.queueNew'])
+  assert.ok(queueButton !== undefined, 'header exposes + Queue new session')
+  queueButton.props.onClick()
+  tree = page.hooks.rerender()
+  const dialogElement = findElementOfType(tree, page.internals.FollowupDialog)
+  assert.ok(dialogElement !== null, 'Queue new session mounts the dialog element')
+  dialogElement.props.onCreated(row, info ?? { workspaceId: 'ws-shop', workspaceTitle: 'Shop', workspacePath: 'C:/work/shop' })
+  return page.hooks.rerender()
+}
+
+async function pageStartRow(page, row) {
+  page.state.followupRows = [row]
+  await page.internals.refreshFollowupsNow()
+  return page.settle()
+}
+
+test('Scheduled header: one orange Queue button, secondary Clear history, scoped follow-up counts, active section, collapsed recent history and preserved timed groups', async () => {
+  const timed = makeRecord({
+    id: 'timed-1',
+    dueAt: '2030-11-15T09:00:00.000Z',
+    text: 'Send the release checklist',
+  })
+  const waiting = makeFollowupRow({ id: 'fu-wait', status: 'waiting', waitingReason: 'waiting-subagents' })
+  const firing = makeFollowupRow({ id: 'fu-fire', status: 'firing' })
+  const failed = makeFollowupRow({
+    id: 'fu-fail', status: 'failed', failureCode: 'source-unavailable', error: 'gone', recoveryAction: 'retry',
+  })
+  const started = makeFollowupRow({
+    id: 'fu-done', status: 'started', newSessionId: 'session-started', promptAcceptedAt: '2026-11-15T07:10:00.000Z',
+  })
+  const cancelled = makeFollowupRow({ id: 'fu-cancel', status: 'cancelled' })
+  const page = await setupPage({
+    allItems: [timed],
+    followupRows: [waiting, firing, failed, started, cancelled],
+  })
+  try {
+    let tree = await page.settle()
+    const queueButton = findButtonByText(tree, page.en['followups.queueNew'])
+    assert.ok(queueButton !== undefined)
+    assert.equal(flatText(queueButton.children), '+ Queue new session')
+    assert.ok(String(queueButton.props.className).includes('dsm-btn'))
+    assert.ok(String(queueButton.props.className).includes('dsm-btn-primary'))
+    assert.equal(nodesByClass(tree, 'dsm-btn-primary').length, 1, 'only one filled primary action in the header')
+    const clearButton = nodesByClass(tree, 'dsm-page-clear')[0]
+    assert.ok(clearButton !== undefined, 'Clear history is present when settled work can be cleared')
+    assert.equal(clearButton.props.className, 'dsm-page-clear', 'Clear history uses the quiet secondary class')
+    assert.equal(flatText(clearButton.children), 'Clear history')
+
+    const countLine = nodesByClass(tree, 'dsm-page-count')[0]
+    assert.ok(flatText(countLine.children).includes('1 message waiting · 2 follow-ups'),
+      'existing count gains only the waiting+firing follow-up suffix: ' + flatText(countLine.children))
+
+    const headings = nodesByClass(tree, 'dsm-group-head').filter(node => node.type === 'h2').map(node => flatText(node.children))
+    assert.ok(headings.some(text => text === 'Follow-up sessions (3)'), 'active + failed rows sit in the follow-up section')
+    assert.equal(headings.some(text => text.includes('Recent follow-ups')), false,
+      'recent history uses a toggle button, not a plain heading')
+    const activeSection = nodesByClass(tree, 'dsm-fu-section')[0]
+    assert.ok(activeSection !== undefined)
+    const activeText = expandedText(activeSection)
+    assert.ok(activeText.includes('Fix checkout tests') && activeText.includes('Shop'))
+    assert.ok(activeText.includes('Waiting for subagents'))
+    assert.ok(activeText.includes('Starting the new session…'))
+    assert.ok(activeText.includes('The source session no longer exists.'))
+    assert.equal(nodesByClass(activeSection, 'dsm-fu-card').some(node => node.props['data-followup-id'] === 'fu-done'), false)
+    assert.equal(nodesByClass(activeSection, 'dsm-fu-card').some(node => node.props['data-followup-id'] === 'fu-cancel'), false)
+
+    const flatNodes = nodesOf(tree)
+    const followupIndex = flatNodes.findIndex(node => flatText(node.children) === 'Follow-up sessions (3)')
+    const timedGroupIndex = flatNodes.findIndex(node => node.props?.className === 'dsm-group-head' && flatText(node.children).length > 0
+      && !['Follow-up sessions (3)'].includes(flatText(node.children)))
+    assert.ok(followupIndex >= 0 && timedGroupIndex > followupIndex, 'follow-up section sits above day groups')
+    assert.ok(flatNodes.some(node => node.type === 'button' && flatText(node.children).includes('Send the release checklist')) === false)
+    assert.ok(expandedText(tree).includes('Send the release checklist'), 'existing timed group content is preserved')
+
+    const recentToggle = findButtonByText(tree, 'Recent follow-ups (2)')
+    assert.ok(recentToggle !== undefined)
+    assert.equal(recentToggle.props['aria-expanded'], false, 'recent follow-ups start collapsed')
+    assert.equal(nodesByClass(tree, 'dsm-fu-card').some(node => node.props['data-followup-id'] === 'fu-done'), false)
+    const openLatest = findButtonByText(tree, page.en['followups.openLatest'])
+    assert.ok(openLatest !== undefined, 'collapsed history still exposes Open latest')
+    openLatest.props.onClick()
+    tree = page.hooks.rerender()
+    assert.deepEqual(page.opened, ['session-started'], 'Open latest calls openSession once')
+    assert.equal(page.state.actionCalls.length + page.state.createCalls.length, 0, 'opening never queues or mutates anything')
+
+    findButtonByText(tree, 'Recent follow-ups (2)').props.onClick()
+    tree = page.hooks.rerender()
+    assert.equal(findButtonByText(tree, 'Recent follow-ups (2)').props['aria-expanded'], true)
+    const recentCards = nodesByClass(tree, 'dsm-fu-recent')[0]
+    assert.ok(nodesByClass(recentCards, 'dsm-fu-card').some(node => node.props['data-followup-id'] === 'fu-done'))
+    const cancelledCard = nodesByClass(recentCards, 'dsm-fu-card').find(node => node.props['data-followup-id'] === 'fu-cancel')
+    assert.ok(cancelledCard !== undefined)
+    assert.equal(nodesOf(cancelledCard).some(node => node.type === 'button'), false, 'cancelled rows are history only')
+    const startedCard = nodesByClass(recentCards, 'dsm-fu-card').find(node => node.props['data-followup-id'] === 'fu-done')
+    const openButton = nodesOf(startedCard).find(node => node.type === 'button' && flatText(node.children) === 'Open')
+    assert.ok(openButton !== undefined)
+    openButton.props.onClick()
+    page.hooks.rerender()
+    assert.deepEqual(page.opened, ['session-started', 'session-started'])
+
+    // Only recent rows: page still has content and never shows the empty state.
+    page.state.followupRows = [started]
+    page.state.allItems = []
+    page.env.dispatchWindow('focus')
+    tree = await page.settle()
+    assert.equal(nodesByClass(tree, 'dsm-fu-section').length, 0, 'empty active section is hidden')
+    assert.ok(nodesByClass(tree, 'dsm-fu-recent').length === 1)
+    assert.equal(findNodeByText(tree, page.en['panel.empty']), undefined,
+      'recent follow-ups keep the page contentful')
+    assert.ok(flatText(nodesByClass(tree, 'dsm-page-count')[0].children).includes('0 messages waiting')
+      && !flatText(nodesByClass(tree, 'dsm-page-count')[0].children).includes('follow-up'),
+    'zero pending follow-ups hide the suffix')
+
+    // Both lists empty: the original empty state returns.
+    page.state.followupRows = []
+    page.env.dispatchWindow('focus')
+    tree = await page.settle()
+    assert.ok(findNodeByText(tree, page.en['panel.empty']), 'empty page only when every group is empty')
+  } finally {
+    page.cleanup()
+  }
+})
+
+test('Scheduled scope filters follow-ups by destination workspace, keeps a hidden-scope result out of the filter, and offers View all', async () => {
+  const shopWaiting = makeFollowupRow({ id: 'fu-shop', status: 'waiting', targetWorkspaceId: 'ws-shop', targetWorkspaceTitle: 'Shop' })
+  const docsWaiting = makeFollowupRow({
+    id: 'fu-docs', status: 'waiting', targetWorkspaceId: 'ws-docs', targetWorkspaceTitle: 'Docs', targetWorkspacePath: 'C:/docs', sourceTitle: 'Docs task',
+  })
+  const page = await setupPage({ followupRows: [shopWaiting, docsWaiting] })
+  try {
+    let tree = await page.settle()
+    findButtonByText(tree, page.en['panel.scopeWorkspace']).props.onClick()
+    tree = await page.settle()
+    assert.ok(page.state.followupListUrls.at(-1).includes('scope=workspace&workspaceId=ws-shop'),
+      'follow-up list follows This workspace by destination workspace')
+    assert.ok(flatText(tree).includes('fu-shop') === false) // data attributes are not text
+    let cards = nodesByClass(tree, 'dsm-fu-card').map(node => node.props['data-followup-id'])
+    assert.deepEqual(cards, ['fu-shop'], 'only rows destined for this workspace render')
+    assert.ok(flatText(nodesByClass(tree, 'dsm-page-count')[0].children).includes('1 follow-up'))
+    assert.equal(findNodeByText(tree, 'Docs task'), undefined)
+
+    // Creating a follow-up for another workspace must not switch filters.
+    const hiddenRow = makeFollowupRow({
+      id: 'fu-created-docs', status: 'waiting', targetWorkspaceId: 'ws-docs', targetWorkspaceTitle: 'Docs', targetWorkspacePath: 'C:/docs', text: 'Docs-only follow-up',
+    })
+    tree = pageQueueFollowup(page, hiddenRow, { workspaceId: 'ws-docs', workspaceTitle: 'Docs', workspacePath: 'C:/docs' })
+    page.state.followupRows.push(hiddenRow)
+    tree = page.hooks.rerender()
+    const hiddenNotice = nodesByClass(tree, 'dsm-fu-hidden-notice')[0]
+    assert.ok(hiddenNotice !== undefined, 'out-of-scope create shows a quiet notice')
+    assert.ok(flatText(hiddenNotice.children).includes('Queued in Docs'))
+    const scopeButtons = nodesByClass(tree, 'dsm-scope-btn')
+    assert.equal(scopeButtons.find(node => flatText(node.children) === 'This workspace').props['aria-pressed'], true,
+      'filter stays on This workspace')
+    assert.equal(nodesByClass(tree, 'dsm-fu-card').some(node => node.props['data-followup-id'] === 'fu-created-docs'), false)
+    assert.deepEqual(page.opened, [], 'hidden-scope creation never arms auto-open')
+
+    const viewAll = nodesByClass(hiddenNotice, 'dsm-fu-viewall')[0] ?? nodesOf(hiddenNotice).find(node => node.type === 'button')
+    assert.ok(viewAll !== undefined && flatText(viewAll.children).includes('View all'))
+    viewAll.props.onClick()
+    tree = await page.settle()
+    assert.ok(page.state.followupListUrls.at(-1).includes('scope=all'), 'View all switches the list to All')
+    assert.equal(nodesByClass(tree, 'dsm-scope-btn').find(node => flatText(node.children) === 'All').props['aria-pressed'], true)
+    cards = nodesByClass(tree, 'dsm-fu-card').map(node => node.props['data-followup-id'])
+    assert.ok(cards.includes('fu-created-docs'), 'the queued row appears in All')
+    assert.equal(nodesByClass(tree, 'dsm-fu-hidden-notice').length, 0)
+
+    // In-scope create: row renders immediately from the action response even while the refresh is in flight.
+    const gate = deferred()
+    page.state.followupGate = gate.promise
+    const immediateRow = makeFollowupRow({ id: 'fu-immediate', status: 'waiting', text: 'Immediate row text' })
+    page.state.followupRows.push(immediateRow)
+    tree = pageQueueFollowup(page, immediateRow, { workspaceId: 'ws-shop', workspaceTitle: 'Shop', workspacePath: 'C:/work/shop' })
+    assert.ok(nodesByClass(tree, 'dsm-fu-card').some(node => node.props['data-followup-id'] === 'fu-immediate'),
+      'new in-scope row renders without waiting for the list refresh')
+    assert.ok(findNodeByText(tree, 'Follow-up queued.'))
+    assert.ok(flatText(tree).includes('Stay here to open it automatically.'),
+      'in-scope create under good conditions mentions guarded auto-open')
+    gate.resolve()
+    page.state.followupGate = null
+    tree = await page.settle()
+    assert.ok(nodesByClass(tree, 'dsm-fu-card').some(node => node.props['data-followup-id'] === 'fu-immediate'))
+  } finally {
+    page.cleanup()
+  }
 })

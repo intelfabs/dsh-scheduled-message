@@ -7,6 +7,7 @@
  */
 
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import test from 'node:test'
 import {
   AUTO_CONTINUE_CHOICES,
@@ -19,6 +20,18 @@ import {
   CONFLICT_WINDOW_MS,
   DOMAIN_NAME,
   DOMAIN_VERSION,
+  FOLLOWUP_ACTIONS,
+  FOLLOWUP_DOMAIN_NAME,
+  FOLLOWUP_DOMAIN_VERSION,
+  FOLLOWUP_HISTORY_MS,
+  FOLLOWUP_MAX_ERROR_CHARS,
+  FOLLOWUP_MAX_FAILURE_CODE_CHARS,
+  FOLLOWUP_MAX_PENDING,
+  FOLLOWUP_REQUEST_PREFIX,
+  FOLLOWUP_RETENTION_MS,
+  FOLLOWUP_STABILITY_WINDOW_MS,
+  FOLLOWUP_STATUSES,
+  FOLLOWUP_TABLE,
   LATE_THRESHOLD_MS,
   MAX_ERROR_CHARS,
   MAX_IMAGE_BYTES,
@@ -43,18 +56,38 @@ import {
   earliestAutoContinue,
   earliestPending,
   estimateBase64Bytes,
+  followupAttachmentSummary,
+  followupClearable,
+  followupDigest,
+  followupProposedSessionId,
+  followupPruneTargets,
+  followupRecentSources,
+  followupRequestId,
+  followupSearchSources,
+  followupShortId,
+  followupSourceEligible,
+  followupSourceRow,
+  followupSourceTitle,
+  followupTitleNeedsId,
+  followupWorkspaceLabel,
   groupRecords,
   historyTargets,
   isAutoContinueFailure,
   isDeepSeekModel,
   isDeepSeekPeak,
+  isFollowupClearable,
+  isFollowupHistoryEligible,
+  isFollowupPending,
   isLate,
   isValidTimeZone,
   localParts,
   migrateRecord,
+  mintFollowupRecord,
   nextUpdatedAt,
   pad2,
   parseLocalDate,
+  parseFollowupRecord,
+  parseFollowupRecordSafe,
   parseRecord,
   pendingSummary,
   pruneTargets,
@@ -66,7 +99,9 @@ import {
   timerDelay,
   to24Hour,
   toMeridiem,
+  transitionFollowup,
   validateCreateRequest,
+  validateFollowupCreate,
   validateMerged,
   validateMessageContent,
   validateTarget,
@@ -1283,4 +1318,1070 @@ test('auto-continue guards hold retention, history clearing and grouping until s
   assert.deepEqual(accepted.rows.map(record => record.id).sort(), ['done', 'stopped'],
     'settled guarded records join ordinary accepted history')
   assert.equal(accepted.rows.some(record => record.id === 'old'), false, 'the accepted group keeps its 24 h window')
+})
+
+// ---------------------------------------------------------------- follow-up sessions
+
+const FOLLOWUP_ID = 'aaaaaaaa-1111-4111-8111-111111111111'
+const FOLLOWUP_EXECUTION_ID = 'bbbbbbbb-2222-4222-8222-222222222222'
+const FOLLOWUP_PROPOSED_ID = 'session-cccccccc-3333-4333-8333-333333333333'
+const FOLLOWUP_SOURCE_ID = 'dddddddd-4444-4444-8444-444444444444'
+const FOLLOWUP_WORKSPACE_ID = 'ws-shop'
+const FOLLOWUP_NOW = Date.parse('2026-12-22T10:00:00.000Z')
+const FOLLOWUP_IMAGE = Object.freeze({ mediaType: 'image/png', data: 'QUJD', name: 'shot.png' })
+const FOLLOWUP_IMMUTABLE = [
+  'id', 'submissionDigest', 'executionId', 'proposedSessionId', 'sourceSessionId',
+  'targetWorkspaceId', 'text', 'images', 'files', 'timeZone', 'createdAt',
+]
+
+function followupPayload(overrides = {}) {
+  return {
+    id: FOLLOWUP_ID,
+    sourceSessionId: FOLLOWUP_SOURCE_ID,
+    targetWorkspaceId: FOLLOWUP_WORKSPACE_ID,
+    text: 'Review the checkout changes.',
+    timeZone: HONG_KONG,
+    ...overrides,
+  }
+}
+
+function validatedFollowup(overrides = {}) {
+  const result = validateFollowupCreate(followupPayload(overrides), FOLLOWUP_NOW)
+  assert.equal(result.ok, true, JSON.stringify(result))
+  return result.value
+}
+
+function durableImages(count) {
+  return Array.from({ length: count }, (_, index) => ({
+    attachmentId: 'att-image-' + (index + 1),
+    mediaType: 'image/png',
+    bytes: 1024,
+    width: 4,
+    height: 4,
+    ...(index === 0 ? { name: 'shot.png' } : {}),
+  }))
+}
+
+function durableFiles(count) {
+  return Array.from({ length: count }, (_, index) => ({
+    attachmentId: 'att-file-' + (index + 1),
+    name: 'file-' + (index + 1) + '.txt',
+    bytes: 12 + index,
+  }))
+}
+
+function mintedFollowup(overrides = {}, options = {}) {
+  const validated = validatedFollowup(overrides)
+  return mintFollowupRecord(validated, {
+    executionId: FOLLOWUP_EXECUTION_ID,
+    proposedSessionId: FOLLOWUP_PROPOSED_ID,
+    nowMs: FOLLOWUP_NOW,
+    images: durableImages(validated.images.length),
+    files: durableFiles(validated.fileIds.length),
+    ...options,
+  })
+}
+
+function guarded(record, extra = {}) {
+  return { expectedStatus: record.status, expectedUpdatedAt: record.updatedAt, ...extra }
+}
+
+function rawFollowup(overrides = {}) {
+  const validated = validatedFollowup()
+  return {
+    id: validated.id,
+    submissionDigest: validated.submissionDigest,
+    executionId: FOLLOWUP_EXECUTION_ID,
+    proposedSessionId: FOLLOWUP_PROPOSED_ID,
+    status: 'waiting',
+    sourceSessionId: validated.sourceSessionId,
+    targetWorkspaceId: validated.targetWorkspaceId,
+    text: validated.text,
+    images: [],
+    files: [],
+    timeZone: validated.timeZone,
+    createdAt: '2026-12-22T10:00:00.000Z',
+    updatedAt: '2026-12-22T10:00:00.000Z',
+    attempts: 0,
+    ...overrides,
+  }
+}
+
+test('follow-up constants define the isolated domain and limits', () => {
+  assert.equal(FOLLOWUP_DOMAIN_NAME, 'dsh_scheduled_message_followups')
+  assert.equal(FOLLOWUP_DOMAIN_VERSION, 1)
+  assert.equal(FOLLOWUP_TABLE, 'followups')
+  assert.deepEqual([...FOLLOWUP_STATUSES], ['waiting', 'firing', 'started', 'failed', 'cancelled'])
+  assert.equal(FOLLOWUP_STABILITY_WINDOW_MS, 3000)
+  assert.equal(FOLLOWUP_MAX_PENDING, 100)
+  assert.equal(FOLLOWUP_HISTORY_MS, 24 * 60 * 60 * 1000)
+  assert.equal(FOLLOWUP_RETENTION_MS, 7 * 24 * 60 * 60 * 1000)
+  assert.equal(FOLLOWUP_MAX_ERROR_CHARS, 500)
+  assert.equal(FOLLOWUP_REQUEST_PREFIX, 'dsm-followup-')
+  assert.equal(FOLLOWUP_MAX_FAILURE_CODE_CHARS, 64)
+  assert.match(FOLLOWUP_DOMAIN_NAME, /^[a-z][a-z0-9_]*$/)
+  assert.notEqual(FOLLOWUP_DOMAIN_NAME, DOMAIN_NAME)
+  for (const action of ['claim', 'complete', 'accept', 'markPromptAccepted', 'reconcileSession', 'fail', 'retry', 'cancel', 'dismiss']) {
+    assert.equal(FOLLOWUP_ACTIONS.includes(action), true, action)
+  }
+})
+
+test('follow-up create validation trims identifiers and text and fingerprints the result', () => {
+  const payload = followupPayload({
+    id: '  AAAAAAAA-1111-4111-8111-111111111111  ',
+    sourceSessionId: '  ' + FOLLOWUP_SOURCE_ID + ' ',
+    targetWorkspaceId: '  ws-shop  ',
+    text: '  Review the checkout changes.  ',
+  })
+  const before = JSON.stringify(payload)
+  const result = validateFollowupCreate(payload, FOLLOWUP_NOW)
+  assert.equal(result.ok, true)
+  assert.equal(JSON.stringify(payload), before, 'input is not mutated')
+  const value = result.value
+  assert.deepEqual(Object.keys(value), [
+    'id', 'sourceSessionId', 'targetWorkspaceId', 'text', 'images', 'fileIds', 'timeZone', 'submissionDigest',
+  ])
+  assert.equal(value.id, FOLLOWUP_ID)
+  assert.equal(value.sourceSessionId, FOLLOWUP_SOURCE_ID)
+  assert.equal(value.targetWorkspaceId, FOLLOWUP_WORKSPACE_ID)
+  assert.equal(value.text, 'Review the checkout changes.')
+  assert.deepEqual(value.images, [])
+  assert.deepEqual(value.fileIds, [])
+  assert.equal(value.timeZone, HONG_KONG)
+  assert.match(value.submissionDigest, /^[0-9a-f]{64}$/)
+  assert.deepEqual(
+    validateFollowupCreate(payload, FOLLOWUP_NOW + 86_400_000),
+    result,
+    'the clock does not change validation or the digest',
+  )
+})
+
+test('follow-up create validation accepts text or at least one attachment', () => {
+  const imageOnly = validateFollowupCreate(followupPayload({
+    text: '   ',
+    images: [{ ...FOLLOWUP_IMAGE, receiptId: 'must-be-ignored', extra: true }],
+  }))
+  assert.equal(imageOnly.ok, true)
+  assert.deepEqual(imageOnly.value.images, [FOLLOWUP_IMAGE], 'images keep only mediaType, data and name')
+  assert.equal(imageOnly.value.text, '')
+
+  const fileOnly = validateFollowupCreate(followupPayload({
+    text: undefined,
+    fileIds: ['  stage-1  ', 'stage-1', 'stage-2'],
+  }))
+  assert.equal(fileOnly.ok, true)
+  assert.deepEqual(fileOnly.value.fileIds, ['stage-1', 'stage-2'], 'staged ids are trimmed and deduplicated')
+  assert.equal(fileOnly.value.text, '')
+
+  const both = validatedFollowup({ text: '  see files ', images: [FOLLOWUP_IMAGE], fileIds: ['stage-1'] })
+  assert.equal(both.text, 'see files')
+  assert.equal(both.images.length, 1)
+  assert.deepEqual(both.fileIds, ['stage-1'])
+})
+
+test('follow-up create validation requires concrete ids and a real IANA zone', () => {
+  for (const payload of [undefined, null, [], 'text', 5]) {
+    const result = validateFollowupCreate(payload)
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'invalid-request')
+  }
+  assert.equal(validateFollowupCreate(followupPayload({ id: undefined })).code, 'invalid-id')
+  assert.equal(validateFollowupCreate(followupPayload({ id: 'not-a-uuid' })).code, 'invalid-id')
+  assert.equal(validateFollowupCreate(followupPayload({ id: '12345678-1234-1234-1234-12345678901' })).code, 'invalid-id')
+  for (const sourceSessionId of [undefined, null, '', '   ', 42]) {
+    const result = validateFollowupCreate(followupPayload({ sourceSessionId }))
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'invalid-source-session-id', String(sourceSessionId))
+  }
+  for (const targetWorkspaceId of [undefined, null, '', '   ', 42]) {
+    const result = validateFollowupCreate(followupPayload({ targetWorkspaceId }))
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'invalid-target-workspace-id', String(targetWorkspaceId))
+  }
+  for (const timeZone of [undefined, null, '', 'Mars/Olympus', 'UTC+8', 8]) {
+    const result = validateFollowupCreate(followupPayload({ timeZone }))
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'invalid-time-zone', String(timeZone))
+  }
+  assert.equal(validateFollowupCreate(followupPayload({ timeZone: 'UTC' })).ok, true)
+})
+
+test('follow-up create validation refuses empty, malformed or oversized content', () => {
+  for (const payload of [
+    followupPayload({ text: '' }),
+    followupPayload({ text: '   \n\t' }),
+    followupPayload({ text: undefined }),
+    followupPayload({ text: '  ', images: [], fileIds: [] }),
+  ]) {
+    const result = validateFollowupCreate(payload)
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'empty')
+  }
+  assert.equal(validateFollowupCreate(followupPayload({ text: 42 })).code, 'invalid-text')
+  assert.equal(validateFollowupCreate(followupPayload({ text: 'a'.repeat(MAX_TEXT_CHARS) })).ok, true)
+  assert.equal(validateFollowupCreate(followupPayload({ text: 'a'.repeat(MAX_TEXT_CHARS + 1) })).code, 'text-too-long')
+
+  const tenImages = Array.from({ length: MAX_IMAGES }, () => ({ mediaType: 'image/png', data: 'QUJD' }))
+  assert.equal(validateFollowupCreate(followupPayload({ text: '', images: tenImages })).ok, true)
+  const eleven = validateFollowupCreate(followupPayload({
+    text: '',
+    images: [...tenImages, { mediaType: 'image/png', data: 'QUJD' }],
+  }))
+  assert.equal(eleven.ok, false)
+  assert.equal(eleven.code, 'too-many-images')
+  const badImages = [
+    null, 'not-an-array', [null], [{}], [{ receiptId: 'r1' }], [{ mediaType: 'image/png' }],
+    [{ mediaType: '', data: 'QUJD' }], [{ mediaType: 'image/png', data: '' }],
+  ]
+  for (const images of badImages) {
+    const result = validateFollowupCreate(followupPayload({ text: '', images }))
+    assert.equal(result.ok, false, JSON.stringify(images))
+    assert.equal(result.code, 'invalid-images', JSON.stringify(images))
+  }
+  const oversized = validateFollowupCreate(followupPayload({
+    text: '',
+    images: [{ mediaType: 'image/png', data: 'A'.repeat(7_000_000) }],
+  }))
+  assert.equal(oversized.ok, false)
+  assert.equal(oversized.code, 'image-too-large')
+})
+
+test('follow-up create validation accepts only staged file id strings', () => {
+  const badFileIds = [
+    null, 'stage-1', {}, [null], [''], ['   '], [{ receiptId: 'r1' }], [{ attachmentId: 'a1' }],
+  ]
+  for (const fileIds of badFileIds) {
+    const result = validateFollowupCreate(followupPayload({ fileIds }))
+    assert.equal(result.ok, false, JSON.stringify(fileIds))
+    assert.equal(result.code, 'invalid-file-ids', JSON.stringify(fileIds))
+  }
+  for (const legacy of [{ fileReceipts: ['receipt-1'] }, { files: [{ receiptId: 'receipt-1' }] }, { fileReceipts: {} }]) {
+    const result = validateFollowupCreate(followupPayload(legacy))
+    assert.equal(result.ok, false)
+    assert.equal(result.code, 'invalid-file-ids')
+  }
+  assert.equal(validateFollowupCreate(followupPayload({ fileReceipts: [], files: [] })).ok, true, 'empty legacy arrays are harmless')
+})
+
+test('followupDigest is a canonical SHA-256 over the semantic fields', () => {
+  const base = validatedFollowup({
+    text: 'Review checkout',
+    images: [
+      { mediaType: 'image/png', data: 'QUJD', name: 'a.png' },
+      { mediaType: 'image/jpeg', data: 'REVG' },
+    ],
+    fileIds: ['stage-2', 'stage-1', 'stage-2'],
+  })
+  const canonical = JSON.stringify([
+    base.sourceSessionId,
+    base.targetWorkspaceId,
+    base.text,
+    [['image/png', 'QUJD', 'a.png'], ['image/jpeg', 'REVG', null]],
+    ['stage-1', 'stage-2'],
+    base.timeZone,
+  ])
+  assert.equal(base.submissionDigest, createHash('sha256').update(canonical).digest('hex'))
+  assert.equal(followupDigest(base), base.submissionDigest)
+  assert.match(followupDigest({}), /^[0-9a-f]{64}$/, 'missing fields hash deterministically instead of throwing')
+
+  const same = validatedFollowup({
+    id: 'eeeeeeee-5555-4555-8555-555555555555',
+    sourceSessionId: '  ' + FOLLOWUP_SOURCE_ID + '  ',
+    targetWorkspaceId: ' ' + FOLLOWUP_WORKSPACE_ID + ' ',
+    text: '  Review checkout  ',
+    images: [
+      { mediaType: 'image/png', data: 'QUJD', name: 'a.png', ignored: 1 },
+      { mediaType: 'image/jpeg', data: 'REVG', name: '' },
+    ],
+    fileIds: [' stage-1 ', 'stage-2'],
+    timeZone: HONG_KONG,
+  })
+  assert.equal(same.submissionDigest, base.submissionDigest, 'id, padding, image extras and file order are non-semantic')
+  assert.equal(
+    followupDigest({ ...base, id: 'ffffffff-6666-4666-8666-666666666666', submissionDigest: 'x', createdAt: 'later' }),
+    base.submissionDigest,
+    'the digest ignores its own field, the record key and record metadata',
+  )
+
+  const changes = [
+    { sourceSessionId: 'other-session' },
+    { targetWorkspaceId: 'ws-other' },
+    { text: 'Review checkout.' },
+    { images: [{ mediaType: 'image/gif', data: 'QUJD', name: 'a.png' }, base.images[1]] },
+    { images: [{ mediaType: 'image/png', data: 'QUJE', name: 'a.png' }, base.images[1]] },
+    { images: [{ mediaType: 'image/png', data: 'QUJD', name: 'b.png' }, base.images[1]] },
+    { images: [{ mediaType: 'image/png', data: 'QUJD' }, base.images[1]] },
+    { images: [base.images[1], base.images[0]] },
+    { fileIds: ['stage-1'] },
+    { fileIds: ['stage-1', 'stage-2', 'stage-3'] },
+    { fileIds: ['stage-1', 'stage-3'] },
+    { timeZone: 'UTC' },
+  ]
+  for (const change of changes) {
+    const changed = validatedFollowup({
+      text: 'Review checkout',
+      images: [
+        { mediaType: 'image/png', data: 'QUJD', name: 'a.png' },
+        { mediaType: 'image/jpeg', data: 'REVG' },
+      ],
+      fileIds: ['stage-2', 'stage-1', 'stage-2'],
+      ...change,
+    })
+    assert.notEqual(changed.submissionDigest, base.submissionDigest, JSON.stringify(change))
+  }
+})
+
+test('mintFollowupRecord builds the initial waiting record without minting ids', () => {
+  const validated = validatedFollowup({
+    images: [FOLLOWUP_IMAGE, { mediaType: 'image/png', data: 'REVG' }],
+    fileIds: ['stage-1', 'stage-2'],
+  })
+  const images = durableImages(2)
+  const files = durableFiles(2)
+  const snapshot = JSON.stringify({ validated, images, files })
+  const record = mintFollowupRecord(validated, {
+    executionId: FOLLOWUP_EXECUTION_ID,
+    proposedSessionId: FOLLOWUP_PROPOSED_ID,
+    nowMs: FOLLOWUP_NOW,
+    images,
+    files,
+  })
+  assert.equal(JSON.stringify({ validated, images, files }), snapshot, 'inputs are not mutated')
+  assert.deepEqual(record, {
+    id: FOLLOWUP_ID,
+    submissionDigest: validated.submissionDigest,
+    executionId: FOLLOWUP_EXECUTION_ID,
+    proposedSessionId: FOLLOWUP_PROPOSED_ID,
+    status: 'waiting',
+    sourceSessionId: FOLLOWUP_SOURCE_ID,
+    targetWorkspaceId: FOLLOWUP_WORKSPACE_ID,
+    text: 'Review the checkout changes.',
+    images,
+    files,
+    timeZone: HONG_KONG,
+    createdAt: '2026-12-22T10:00:00.000Z',
+    updatedAt: '2026-12-22T10:00:00.000Z',
+    attempts: 0,
+  })
+  assert.deepEqual(parseFollowupRecord(record), record)
+  for (const key of ['claimedAt', 'newSessionId', 'promptAcceptedAt', 'failureCode', 'error']) {
+    assert.equal(Object.hasOwn(record, key), false, key + ' is absent initially')
+  }
+  const plain = mintedFollowup()
+  assert.deepEqual(plain.images, [])
+  assert.deepEqual(plain.files, [])
+  assert.equal(plain.id, FOLLOWUP_ID)
+})
+
+test('mintFollowupRecord refuses unresolved attachments, mismatched digests and bad ids', () => {
+  const validated = validatedFollowup({ images: [FOLLOWUP_IMAGE], fileIds: ['stage-1'] })
+  const options = {
+    executionId: FOLLOWUP_EXECUTION_ID,
+    proposedSessionId: FOLLOWUP_PROPOSED_ID,
+    nowMs: FOLLOWUP_NOW,
+    images: durableImages(1),
+    files: durableFiles(1),
+  }
+  assert.equal(mintFollowupRecord(validated, options).status, 'waiting')
+  assert.equal(
+    mintFollowupRecord({ ...validated, submissionDigest: undefined }, options).submissionDigest,
+    validated.submissionDigest,
+    'a missing digest is recomputed from the normalized fields',
+  )
+  assert.throws(() => mintFollowupRecord(validated, { ...options, images: [] }), /resolved images/)
+  assert.throws(() => mintFollowupRecord(validated, { ...options, files: [] }), /resolved files/)
+  assert.throws(() => mintFollowupRecord(validated, { ...options, images: validated.images }), /inline data/)
+  assert.throws(() => mintFollowupRecord({ ...validated, submissionDigest: '0'.repeat(64) }, options), /does not match/)
+  assert.throws(() => mintFollowupRecord(validated, { ...options, executionId: 'not-a-uuid' }), /executionId/)
+  assert.throws(() => mintFollowupRecord(validated, { ...options, proposedSessionId: FOLLOWUP_EXECUTION_ID }), /proposedSessionId/)
+  assert.throws(() => mintFollowupRecord(validated, { ...options, nowMs: Number.NaN }), /nowMs/)
+  assert.throws(() => mintFollowupRecord(validated, { ...options, files: undefined }), /resolved files/)
+  assert.throws(() => mintFollowupRecord(null, options), /validated submission/)
+  assert.throws(() => mintFollowupRecord(validated, null), /options/)
+})
+
+test('parseFollowupRecord normalizes fields, defaults attempts and drops unknown fields', () => {
+  const raw = rawFollowup({
+    id: '  AAAAAAAA-1111-4111-8111-111111111111 ',
+    executionId: ' BBBBBBBB-2222-4222-8222-222222222222',
+    proposedSessionId: 'SESSION-CCCCCCCC-3333-4333-8333-333333333333',
+    sourceSessionId: '  src-1 ',
+    targetWorkspaceId: ' ws-9 ',
+    images: [{ attachmentId: 'att-1', mediaType: 'image/png', bytes: 3, width: 1, height: 1 }],
+    files: [{ attachmentId: 'att-2', name: 'log.txt', bytes: 12 }],
+    attempts: undefined,
+    claimedAt: null,
+    extra: 'ignored',
+  })
+  const record = parseFollowupRecord(raw)
+  assert.equal(record.id, FOLLOWUP_ID)
+  assert.equal(record.executionId, FOLLOWUP_EXECUTION_ID)
+  assert.equal(record.proposedSessionId, FOLLOWUP_PROPOSED_ID)
+  assert.equal(record.sourceSessionId, 'src-1')
+  assert.equal(record.targetWorkspaceId, 'ws-9')
+  assert.equal(record.attempts, 0)
+  assert.equal(Object.hasOwn(record, 'claimedAt'), false)
+  assert.equal(Object.hasOwn(record, 'extra'), false)
+  assert.deepEqual(record.images, [{ attachmentId: 'att-1', mediaType: 'image/png', bytes: 3, width: 1, height: 1 }])
+  assert.notEqual(record.images[0], raw.images[0], 'stored refs are copied, not aliased')
+  assert.deepEqual(record.files, [{ attachmentId: 'att-2', name: 'log.txt', bytes: 12 }])
+  assert.deepEqual(parseFollowupRecord(record), record, 'parse is idempotent')
+  const safe = parseFollowupRecordSafe(raw)
+  assert.equal(safe.ok, true)
+  assert.deepEqual(safe.value, record)
+  const invalid = parseFollowupRecordSafe({ ...raw, status: 'pending' })
+  assert.equal(invalid.ok, false)
+  assert.equal(invalid.code, 'invalid-record')
+  assert.match(invalid.message, /unknown status/)
+  assert.throws(() => parseFollowupRecord(null), /must be an object/)
+})
+
+test('parseFollowupRecord rejects malformed identities, timestamps, zones and content', () => {
+  const bad = [
+    [{ id: 'nope' }, /id must be a UUID/],
+    [{ submissionDigest: 'abc' }, /submissionDigest/],
+    [{ executionId: 'nope' }, /executionId/],
+    [{ proposedSessionId: FOLLOWUP_EXECUTION_ID }, /proposedSessionId/],
+    [{ proposedSessionId: 'session-nope' }, /proposedSessionId/],
+    [{ status: 'pending' }, /unknown status/],
+    [{ status: undefined }, /unknown status/],
+    [{ sourceSessionId: '  ' }, /sourceSessionId/],
+    [{ targetWorkspaceId: 7 }, /targetWorkspaceId/],
+    [{ text: 7 }, /text must be a string/],
+    [{ text: 'a'.repeat(MAX_TEXT_CHARS + 1) }, /text is too long/],
+    [{ text: '   ', images: [], files: [] }, /text or an attachment/],
+    [{ timeZone: 'Mars/Olympus' }, /timeZone/],
+    [{ createdAt: 'yesterday' }, /createdAt/],
+    [{ updatedAt: 'not a date' }, /updatedAt/],
+    [{ createdAt: '2026-12-22T10:00:01.000Z', updatedAt: '2026-12-22T10:00:00.000Z' }, /must not precede/],
+    [{ attempts: -1 }, /attempts/],
+    [{ attempts: 1.5 }, /attempts/],
+    [{ claimedAt: 'nope' }, /claimedAt/],
+    [{ newSessionId: '' }, /newSessionId/],
+    [{ promptAcceptedAt: 'soon' }, /promptAcceptedAt/],
+    [{ error: 9 }, /error/],
+    [{ images: 'x' }, /images must be an array/],
+    [{ files: ['x'] }, /files entries must be objects/],
+    [{ images: [{ receiptId: 'receipt-1' }] }, /upload receipts/],
+    [{ images: [{ attachmentId: 'att-1', data: 'QUJD' }] }, /inline data/],
+    [{ files: [{ attachmentId: 'att-1', receiptId: 'r' }] }, /upload receipts/],
+    [{ files: [{ name: 'missing-id.txt' }] }, /attachmentId/],
+    [{ files: [{ attachmentId: 'att-1', bytes: -1 }] }, /bytes/],
+  ]
+  for (const [overrides, pattern] of bad) {
+    assert.throws(() => parseFollowupRecord(rawFollowup(overrides)), pattern, JSON.stringify(overrides))
+  }
+})
+
+test('parseFollowupRecord enforces status invariants and bounds failure detail', () => {
+  const claimedAt = '2026-12-22T10:00:01.000Z'
+  const acceptedAt = '2026-12-22T10:00:02.000Z'
+  const later = '2026-12-22T10:00:03.000Z'
+  assert.equal(parseFollowupRecord(rawFollowup({ status: 'firing', claimedAt, updatedAt: claimedAt, attempts: 1 })).status, 'firing')
+  assert.equal(parseFollowupRecord(rawFollowup({ status: 'firing', claimedAt, attempts: 1, newSessionId: 'actual-1' })).newSessionId, 'actual-1')
+  const started = parseFollowupRecord(rawFollowup({
+    status: 'started', claimedAt, attempts: 1, newSessionId: 'actual-1', promptAcceptedAt: acceptedAt,
+  }))
+  assert.equal(started.promptAcceptedAt, acceptedAt)
+  const preClaimFailed = parseFollowupRecord(rawFollowup({
+    status: 'failed', failureCode: 'source-archived', error: 'The source was archived.', updatedAt: later,
+  }))
+  assert.equal(preClaimFailed.attempts, 0)
+  const postClaimFailed = parseFollowupRecord(rawFollowup({
+    status: 'failed', claimedAt, attempts: 2, newSessionId: 'actual-1', failureCode: 'prompt-timeout',
+  }))
+  assert.equal(postClaimFailed.attempts, 2)
+  assert.equal(parseFollowupRecord(rawFollowup({ status: 'cancelled', updatedAt: later })).status, 'cancelled')
+
+  const bad = [
+    [{ status: 'firing', attempts: 0 }, /firing records need a claim/],
+    [{ status: 'firing', claimedAt, attempts: 1, promptAcceptedAt: acceptedAt }, /firing records cannot carry acceptance/],
+    [{ status: 'firing', claimedAt, attempts: 1, failureCode: 'x' }, /firing records cannot carry acceptance or failure/],
+    [{ status: 'started', claimedAt, attempts: 1, newSessionId: 'actual-1' }, /started records need a claim/],
+    [{ status: 'started', claimedAt, attempts: 1, promptAcceptedAt: acceptedAt }, /started records need a claim/],
+    [{ status: 'started', claimedAt, attempts: 1, newSessionId: 'actual-1', promptAcceptedAt: acceptedAt, failureCode: 'x' }, /started records cannot carry failure/],
+    [{ status: 'failed', claimedAt, attempts: 1 }, /failed records need a failureCode/],
+    [{ status: 'failed', failureCode: 'x', promptAcceptedAt: acceptedAt }, /failed records cannot carry prompt acceptance/],
+    [{ status: 'failed', failureCode: 'x', attempts: 1 }, /pre-claim failure/],
+    [{ status: 'failed', failureCode: 'x', newSessionId: 'actual-1' }, /pre-claim failure/],
+    [{ status: 'failed', failureCode: 'x', claimedAt, attempts: 0 }, /post-claim failure needs at least one attempt/],
+    [{ status: 'waiting', claimedAt }, /waiting records cannot carry/],
+    [{ status: 'waiting', attempts: 1 }, /waiting records cannot have delivery attempts/],
+    [{ status: 'waiting', newSessionId: 'actual-1' }, /waiting records cannot carry/],
+    [{ status: 'waiting', failureCode: 'x' }, /waiting records cannot carry/],
+    [{ status: 'waiting', error: 'x' }, /waiting records cannot carry/],
+    [{ status: 'cancelled', attempts: 1, updatedAt: later }, /cancelled records cannot have delivery attempts/],
+    [{ status: 'cancelled', claimedAt, updatedAt: later }, /cancelled records cannot carry/],
+    [{ status: 'cancelled', failureCode: 'x', updatedAt: later }, /cancelled records cannot carry/],
+  ]
+  for (const [overrides, pattern] of bad) {
+    assert.throws(() => parseFollowupRecord(rawFollowup(overrides)), pattern, JSON.stringify(overrides))
+  }
+
+  const longError = 'e'.repeat(1200)
+  const bounded = parseFollowupRecord(rawFollowup({
+    status: 'failed', failureCode: '  prompt-timeout  ', error: longError,
+  }))
+  assert.equal(bounded.failureCode, 'prompt-timeout')
+  assert.equal(bounded.error.length, FOLLOWUP_MAX_ERROR_CHARS)
+  assert.equal(bounded.error.length, 500)
+  const longCode = parseFollowupRecord(rawFollowup({ status: 'failed', failureCode: 'x'.repeat(200) })).failureCode
+  assert.equal(longCode.length, FOLLOWUP_MAX_FAILURE_CODE_CHARS)
+  assert.equal(longCode.length, 64)
+  assert.equal(
+    parseFollowupRecord(rawFollowup({ status: 'failed', failureCode: 'x', error: longError }), { maxErrorChars: 20 }).error.length,
+    20,
+  )
+  assert.equal(Object.hasOwn(parseFollowupRecord(rawFollowup({ status: 'failed', failureCode: 'x', error: '' })), 'error'), false)
+})
+
+test('claim moves waiting to firing only with the expected status and updatedAt', () => {
+  const waiting = mintedFollowup()
+  const before = structuredClone(waiting)
+  const claimed = transitionFollowup(waiting, { ...guarded(waiting), action: 'claim', nowMs: FOLLOWUP_NOW })
+  assert.equal(claimed.ok, true)
+  assert.deepEqual(waiting, before, 'input record is not mutated')
+  const firing = claimed.value
+  assert.equal(firing.status, 'firing')
+  assert.equal(firing.claimedAt, '2026-12-22T10:00:00.000Z')
+  assert.equal(firing.attempts, 1)
+  assert.equal(firing.updatedAt, '2026-12-22T10:00:00.001Z', 'updatedAt advances even at the same millisecond')
+  assert.deepEqual(parseFollowupRecord(firing), firing)
+  for (const key of FOLLOWUP_IMMUTABLE) assert.deepEqual(firing[key], waiting[key], key + ' is immutable')
+
+  const again = transitionFollowup(firing, { ...guarded(firing), action: 'claim', nowMs: FOLLOWUP_NOW + 10 })
+  assert.equal(again.ok, false)
+  assert.equal(again.code, 'illegal-transition', 'an existing firing row does not win a second claim')
+  assert.deepEqual(again.current, firing)
+
+  const stale = transitionFollowup(firing, {
+    expectedStatus: 'waiting', expectedUpdatedAt: firing.updatedAt, action: 'claim', nowMs: FOLLOWUP_NOW + 10,
+  })
+  assert.equal(stale.ok, false)
+  assert.equal(stale.code, 'conflict')
+  assert.deepEqual(stale.current, firing)
+  const staleVersion = transitionFollowup(firing, {
+    expectedStatus: 'waiting', expectedUpdatedAt: waiting.updatedAt, action: 'claim', nowMs: FOLLOWUP_NOW + 10,
+  })
+  assert.equal(staleVersion.code, 'conflict')
+  assert.equal(staleVersion.current.status, 'firing')
+
+  assert.equal(transitionFollowup(waiting, { action: 'claim', nowMs: FOLLOWUP_NOW }).code, 'illegal-transition')
+  assert.equal(transitionFollowup(waiting, { ...guarded(waiting), action: 'claim', nowMs: Number.NaN }).code, 'illegal-transition')
+  const invalidRecord = transitionFollowup({ id: 'nope' }, {
+    action: 'claim', expectedStatus: 'waiting', expectedUpdatedAt: 'x', nowMs: FOLLOWUP_NOW,
+  })
+  assert.equal(invalidRecord.ok, false)
+  assert.equal(invalidRecord.code, 'illegal-transition')
+  assert.equal(transitionFollowup(waiting, { ...guarded(waiting), action: 'teleport', nowMs: FOLLOWUP_NOW }).code, 'illegal-transition')
+})
+
+test('delivery records the actual session id while firing and accepts the prompt once', () => {
+  const waiting = mintedFollowup()
+  const firing = transitionFollowup(waiting, { ...guarded(waiting), action: 'claim', nowMs: FOLLOWUP_NOW }).value
+  const reconciled = transitionFollowup(firing, {
+    ...guarded(firing), action: 'reconcileSession', newSessionId: '  actual-session-1  ', nowMs: FOLLOWUP_NOW + 5,
+  })
+  assert.equal(reconciled.ok, true)
+  assert.equal(reconciled.value.status, 'firing')
+  assert.equal(reconciled.value.newSessionId, 'actual-session-1')
+  assert.equal(reconciled.value.claimedAt, firing.claimedAt)
+  assert.equal(reconciled.value.attempts, 1)
+  assert.equal(reconciled.value.updatedAt, '2026-12-22T10:00:00.005Z')
+  const sameAgain = transitionFollowup(reconciled.value, {
+    ...guarded(reconciled.value), action: 'reconcileSession', newSessionId: 'actual-session-1', nowMs: FOLLOWUP_NOW - 1000,
+  })
+  assert.equal(sameAgain.ok, true, 'recording the same id again is idempotent')
+  assert.equal(sameAgain.value.newSessionId, 'actual-session-1')
+  assert.equal(
+    Date.parse(sameAgain.value.updatedAt) > Date.parse(reconciled.value.updatedAt),
+    true,
+    'updatedAt advances even when the clock moves backwards',
+  )
+  const changed = transitionFollowup(reconciled.value, {
+    ...guarded(reconciled.value), action: 'reconcileSession', newSessionId: 'actual-session-2', nowMs: FOLLOWUP_NOW + 6,
+  })
+  assert.equal(changed.ok, false)
+  assert.equal(changed.code, 'illegal-transition')
+  assert.equal(changed.current.newSessionId, 'actual-session-1')
+  assert.equal(
+    transitionFollowup(firing, { ...guarded(firing), action: 'reconcileSession', newSessionId: '   ', nowMs: FOLLOWUP_NOW + 6 }).code,
+    'illegal-transition',
+  )
+  assert.equal(
+    transitionFollowup(firing, { ...guarded(firing), action: 'reconcileSession', nowMs: FOLLOWUP_NOW + 6 }).code,
+    'illegal-transition',
+  )
+
+  const noSession = transitionFollowup(firing, { ...guarded(firing), action: 'complete', nowMs: FOLLOWUP_NOW + 7 })
+  assert.equal(noSession.ok, false)
+  assert.equal(noSession.code, 'illegal-transition', 'acceptance needs an actual new session id')
+  const completed = transitionFollowup(firing, {
+    ...guarded(firing), action: 'complete', newSessionId: 'actual-through-complete', nowMs: FOLLOWUP_NOW + 7,
+  })
+  assert.equal(completed.ok, true)
+  assert.equal(completed.value.status, 'started')
+  assert.equal(completed.value.newSessionId, 'actual-through-complete')
+  assert.equal(completed.value.promptAcceptedAt, '2026-12-22T10:00:00.007Z')
+  assert.equal(completed.value.claimedAt, firing.claimedAt)
+  assert.equal(completed.value.attempts, 1)
+  for (const key of FOLLOWUP_IMMUTABLE) assert.deepEqual(completed.value[key], waiting[key], key + ' is immutable')
+
+  const accepted = transitionFollowup(reconciled.value, { ...guarded(reconciled.value), action: 'accept', nowMs: FOLLOWUP_NOW + 8 })
+  assert.equal(accepted.ok, true)
+  assert.equal(accepted.value.status, 'started')
+  assert.equal(accepted.value.newSessionId, 'actual-session-1')
+  assert.equal(accepted.value.promptAcceptedAt, '2026-12-22T10:00:00.008Z')
+  const marked = transitionFollowup(reconciled.value, {
+    ...guarded(reconciled.value), action: 'markPromptAccepted', nowMs: FOLLOWUP_NOW + 9,
+  })
+  assert.equal(marked.ok, true)
+  assert.equal(marked.value.status, 'started')
+  assert.equal(marked.value.promptAcceptedAt, '2026-12-22T10:00:00.009Z')
+
+  const conflictId = transitionFollowup(reconciled.value, {
+    ...guarded(reconciled.value), action: 'complete', newSessionId: 'other-session', nowMs: FOLLOWUP_NOW + 10,
+  })
+  assert.equal(conflictId.code, 'illegal-transition')
+  assert.equal(conflictId.current.newSessionId, 'actual-session-1')
+  assert.equal(
+    transitionFollowup(completed.value, { ...guarded(completed.value), action: 'complete', nowMs: FOLLOWUP_NOW + 11 }).code,
+    'illegal-transition',
+  )
+  assert.equal(
+    transitionFollowup(completed.value, { ...guarded(reconciled.value), action: 'complete', nowMs: FOLLOWUP_NOW + 11 }).code,
+    'conflict',
+  )
+  assert.equal(
+    transitionFollowup(waiting, { ...guarded(waiting), action: 'accept', newSessionId: 'actual', nowMs: FOLLOWUP_NOW + 11 }).code,
+    'illegal-transition',
+  )
+})
+
+test('failure is bounded and pre-claim or post-claim retry keeps every identity', () => {
+  const waiting = mintedFollowup()
+  const failedPre = transitionFollowup(waiting, {
+    ...guarded(waiting),
+    action: 'fail',
+    failureCode: '  source-archived  ',
+    error: 'e'.repeat(700),
+    recoveryAction: 'retry',
+    nowMs: FOLLOWUP_NOW,
+  })
+  assert.equal(failedPre.ok, true)
+  const pre = failedPre.value
+  assert.equal(pre.status, 'failed')
+  assert.equal(pre.failureCode, 'source-archived')
+  assert.equal(pre.error.length, 500)
+  assert.equal(pre.attempts, 0)
+  for (const key of ['claimedAt', 'newSessionId', 'promptAcceptedAt']) {
+    assert.equal(Object.hasOwn(pre, key), false, key + ' is absent on a pre-claim failure')
+  }
+  for (const key of FOLLOWUP_IMMUTABLE) assert.deepEqual(pre[key], waiting[key], key)
+
+  const illegalFails = [
+    { ...guarded(waiting), action: 'fail', failureCode: '   ', nowMs: FOLLOWUP_NOW },
+    { ...guarded(waiting), action: 'fail', error: 'no code', nowMs: FOLLOWUP_NOW },
+    { ...guarded(waiting), action: 'fail', failureCode: 'x', recoveryAction: 'maybe', nowMs: FOLLOWUP_NOW },
+    { ...guarded(waiting), action: 'fail', failureCode: 'x', error: 5, nowMs: FOLLOWUP_NOW },
+    { ...guarded(waiting), action: 'fail', failureCode: 'x', newSessionId: 'actual-1', nowMs: FOLLOWUP_NOW },
+  ]
+  for (const input of illegalFails) {
+    const result = transitionFollowup(waiting, input)
+    assert.equal(result.ok, false, JSON.stringify(input))
+    assert.equal(result.code, 'illegal-transition')
+  }
+  const retriedPre = transitionFollowup(pre, { ...guarded(pre), action: 'retry', nowMs: FOLLOWUP_NOW + 1000 })
+  assert.equal(retriedPre.ok, true)
+  const waitingAgain = retriedPre.value
+  assert.equal(waitingAgain.status, 'waiting')
+  assert.equal(waitingAgain.attempts, 0)
+  assert.equal(waitingAgain.updatedAt, '2026-12-22T10:00:01.000Z')
+  for (const key of ['claimedAt', 'newSessionId', 'promptAcceptedAt', 'failureCode', 'error']) {
+    assert.equal(Object.hasOwn(waitingAgain, key), false, key + ' is cleared by a pre-claim retry')
+  }
+  for (const key of FOLLOWUP_IMMUTABLE) assert.deepEqual(waitingAgain[key], waiting[key], key)
+
+  const claimed = transitionFollowup(waitingAgain, {
+    ...guarded(waitingAgain), action: 'claim', nowMs: FOLLOWUP_NOW + 2000,
+  }).value
+  const firing = transitionFollowup(claimed, {
+    ...guarded(claimed), action: 'reconcileSession', newSessionId: 'actual-9', nowMs: FOLLOWUP_NOW + 3000,
+  }).value
+  const failedPost = transitionFollowup(firing, {
+    ...guarded(firing),
+    action: 'fail',
+    failureCode: 'attach-expired',
+    error: 'Staged files expired.',
+    newSessionId: 'actual-9',
+    recoveryAction: 'review',
+    nowMs: FOLLOWUP_NOW + 4000,
+  })
+  assert.equal(failedPost.ok, true)
+  const post = failedPost.value
+  assert.equal(post.status, 'failed')
+  assert.equal(post.claimedAt, firing.claimedAt)
+  assert.equal(post.attempts, 1)
+  assert.equal(post.newSessionId, 'actual-9')
+  assert.equal(post.failureCode, 'attach-expired')
+  assert.equal(post.error, 'Staged files expired.')
+  const changedOnFail = transitionFollowup(firing, {
+    ...guarded(firing), action: 'fail', failureCode: 'x', newSessionId: 'other', nowMs: FOLLOWUP_NOW + 4001,
+  })
+  assert.equal(changedOnFail.code, 'illegal-transition')
+  assert.equal(changedOnFail.current.newSessionId, 'actual-9')
+
+  const retriedPost = transitionFollowup(post, { ...guarded(post), action: 'retry', nowMs: FOLLOWUP_NOW + 5000 })
+  assert.equal(retriedPost.ok, true)
+  const firingAgain = retriedPost.value
+  assert.equal(firingAgain.status, 'firing')
+  assert.equal(firingAgain.attempts, 2)
+  assert.equal(firingAgain.claimedAt, firing.claimedAt)
+  assert.equal(firingAgain.newSessionId, 'actual-9')
+  for (const key of ['failureCode', 'error', 'promptAcceptedAt']) {
+    assert.equal(Object.hasOwn(firingAgain, key), false, key + ' is cleared by a post-claim retry')
+  }
+  for (const key of FOLLOWUP_IMMUTABLE) assert.deepEqual(firingAgain[key], waiting[key], key)
+  assert.equal(followupRequestId(firingAgain), followupRequestId(waiting), 'retry keeps the prompt request id')
+
+  assert.equal(
+    transitionFollowup(firingAgain, { ...guarded(firingAgain), action: 'claim', nowMs: FOLLOWUP_NOW + 5001 }).code,
+    'illegal-transition',
+  )
+  const done = transitionFollowup(firingAgain, { ...guarded(firingAgain), action: 'complete', nowMs: FOLLOWUP_NOW + 6000 })
+  assert.equal(done.ok, true)
+  assert.equal(done.value.status, 'started')
+  assert.equal(done.value.newSessionId, 'actual-9')
+  assert.equal(done.value.attempts, 2)
+  for (const key of FOLLOWUP_IMMUTABLE) assert.deepEqual(done.value[key], waiting[key], key)
+  assert.equal(
+    transitionFollowup(done.value, { ...guarded(done.value), action: 'retry', nowMs: FOLLOWUP_NOW + 7000 }).code,
+    'illegal-transition',
+  )
+  assert.equal(
+    transitionFollowup(waiting, { ...guarded(waiting), action: 'retry', nowMs: FOLLOWUP_NOW + 7000 }).code,
+    'illegal-transition',
+  )
+})
+
+test('cancel and dismiss never touch the source and only act from allowed states', () => {
+  const waiting = mintedFollowup()
+  const cancelled = transitionFollowup(waiting, { ...guarded(waiting), action: 'cancel', nowMs: FOLLOWUP_NOW })
+  assert.equal(cancelled.ok, true)
+  assert.equal(cancelled.value.status, 'cancelled')
+  assert.equal(cancelled.value.updatedAt, '2026-12-22T10:00:00.001Z')
+  for (const key of FOLLOWUP_IMMUTABLE) assert.deepEqual(cancelled.value[key], waiting[key], key + ' is unchanged by cancel')
+  for (const key of ['claimedAt', 'newSessionId', 'promptAcceptedAt', 'failureCode', 'error']) {
+    assert.equal(Object.hasOwn(cancelled.value, key), false, key)
+  }
+  assert.equal(
+    transitionFollowup(cancelled.value, { ...guarded(cancelled.value), action: 'cancel', nowMs: FOLLOWUP_NOW + 10 }).code,
+    'illegal-transition',
+  )
+  const cancelStale = transitionFollowup(cancelled.value, { ...guarded(waiting), action: 'cancel', nowMs: FOLLOWUP_NOW + 10 })
+  assert.equal(cancelStale.code, 'conflict')
+  assert.equal(cancelStale.current.status, 'cancelled')
+  assert.equal(
+    transitionFollowup(cancelled.value, { ...guarded(cancelled.value), action: 'claim', nowMs: FOLLOWUP_NOW + 11 }).code,
+    'illegal-transition',
+  )
+
+  const firing = transitionFollowup(waiting, { ...guarded(waiting), action: 'claim', nowMs: FOLLOWUP_NOW + 1 }).value
+  const cancelFiringStale = transitionFollowup(firing, { ...guarded(waiting), action: 'cancel', nowMs: FOLLOWUP_NOW + 2 })
+  assert.equal(cancelFiringStale.code, 'conflict')
+  assert.equal(cancelFiringStale.current.status, 'firing')
+  const cancelFiringCurrent = transitionFollowup(firing, { ...guarded(firing), action: 'cancel', nowMs: FOLLOWUP_NOW + 2 })
+  assert.equal(cancelFiringCurrent.code, 'illegal-transition', 'no cancellation after claim')
+
+  const failed = transitionFollowup(waiting, {
+    ...guarded(waiting), action: 'fail', failureCode: 'source-archived', nowMs: FOLLOWUP_NOW,
+  }).value
+  const dismissed = transitionFollowup(failed, { ...guarded(failed), action: 'dismiss', nowMs: FOLLOWUP_NOW + 1 })
+  assert.deepEqual(dismissed, { ok: true, value: null, delete: true, id: failed.id })
+  const dismissedWithoutClock = transitionFollowup(failed, { ...guarded(failed), action: 'dismiss' })
+  assert.deepEqual(dismissedWithoutClock, { ok: true, value: null, delete: true, id: failed.id }, 'dismiss changes no record and needs no clock')
+  assert.equal(
+    transitionFollowup(waiting, { ...guarded(waiting), action: 'dismiss', nowMs: FOLLOWUP_NOW + 1 }).code,
+    'illegal-transition',
+  )
+  assert.equal(
+    transitionFollowup(firing, { ...guarded(firing), action: 'dismiss', nowMs: FOLLOWUP_NOW + 2 }).code,
+    'illegal-transition',
+  )
+  const staleDismiss = transitionFollowup(failed, {
+    expectedStatus: 'failed', expectedUpdatedAt: waiting.updatedAt, action: 'dismiss', nowMs: FOLLOWUP_NOW + 2,
+  })
+  assert.equal(staleDismiss.code, 'conflict')
+  assert.deepEqual(staleDismiss.current, failed)
+})
+
+test('followupRequestId and followupProposedSessionId use the fixed prefixes', () => {
+  const waiting = mintedFollowup()
+  assert.equal(followupRequestId(waiting), 'dsm-followup-' + FOLLOWUP_EXECUTION_ID)
+  assert.equal(followupRequestId(FOLLOWUP_EXECUTION_ID), FOLLOWUP_REQUEST_PREFIX + FOLLOWUP_EXECUTION_ID)
+  assert.equal(followupProposedSessionId('CCCCCCCC-3333-4333-8333-333333333333'), FOLLOWUP_PROPOSED_ID)
+  assert.equal(followupProposedSessionId('cccccccc-3333-4333-8333-333333333333'), 'session-cccccccc-3333-4333-8333-333333333333')
+  for (const value of [undefined, null, '', '   ', {}, { executionId: '' }, 5]) {
+    assert.throws(() => followupRequestId(value), /executionId/)
+  }
+  for (const value of [undefined, null, '', 'not-a-uuid', FOLLOWUP_PROPOSED_ID]) {
+    assert.throws(() => followupProposedSessionId(value), /UUID/)
+  }
+})
+
+const SOURCE_NOW = 1_800_000_000_000
+
+test('follow-up sources exclude archived, subagent and side origins', () => {
+  assert.equal(followupSourceEligible({ sessionId: 'ordinary-1', origin: 'ordinary' }), true)
+  assert.equal(followupSourceEligible({ sessionId: 'rewind-1', origin: 'rewind' }), true)
+  assert.equal(followupSourceEligible({ sessionId: 'legacy-1' }), true, 'an absent origin is an ordinary legacy session')
+  assert.equal(followupSourceEligible({ sessionId: 'subagent-prefixed', origin: 'ordinary' }), true, 'origin, not the id prefix, decides')
+  assert.equal(followupSourceEligible({ sessionId: 'child-1', origin: 'subagent' }), false)
+  assert.equal(followupSourceEligible({ sessionId: 'side-1', origin: 'side' }), false)
+  assert.equal(followupSourceEligible({ sessionId: 'child-2', origin: { kind: 'subagent' } }), false)
+  assert.equal(followupSourceEligible({ sessionId: 'side-2', origin: { type: 'side' } }), false)
+  assert.equal(followupSourceEligible({ sessionId: 'archived-1', archived: true, origin: 'ordinary' }), false)
+  assert.equal(followupSourceEligible({ sessionId: 'archived-rewind', archived: true, origin: 'rewind' }), false)
+  assert.equal(followupSourceEligible({ sessionId: 'blank-1', blank: true }), true)
+  assert.equal(followupSourceEligible({ sessionId: 'archived-false', archived: false }), true)
+  assert.equal(followupSourceEligible({ id: 'row-style-id', origin: 'rewind' }), true)
+  for (const bad of [undefined, null, {}, { sessionId: '   ' }, { sessionId: 7 }, [], 'ordinary']) {
+    assert.equal(followupSourceEligible(bad), false, JSON.stringify(bad))
+  }
+})
+
+test('follow-up source titles prefer projections, then title, then the short id', () => {
+  assert.equal(followupSourceTitle({
+    sessionId: 'aaaaaaaa-1111-4111-8111-111111111111',
+    title: 'Plain title',
+    projections: { values: { title: '  Projected title  ' } },
+  }), 'Projected title')
+  assert.equal(followupSourceTitle({ sessionId: 'aaaaaaaa-1111-4111-8111-111111111111', title: '  Plain title  ' }), 'Plain title')
+  assert.equal(followupSourceTitle({
+    sessionId: 'aaaaaaaa-1111-4111-8111-111111111111', title: '  ', projections: { values: { title: '' } },
+  }), 'aaaaaaaa')
+  assert.equal(followupSourceTitle({ id: 'bbbbbbbb-2222-4222-8222-222222222222' }), 'bbbbbbbb')
+  assert.equal(followupSourceTitle({
+    sessionId: 'cccccccc-3333-4333-8333-333333333333', title: 42, projections: { values: { title: ['not', 'text'] } },
+  }), 'cccccccc')
+  assert.equal(followupSourceTitle({
+    sessionId: 'session-cccccccc-3333-4333-8333-333333333333', title: '  ', displayTitle: '  Shown title  ',
+  }), 'Shown title', 'a client-side displayTitle is a compatible fallback')
+  assert.equal(
+    followupSourceTitle({ sessionId: 'session-cccccccc-3333-4333-8333-333333333333' }),
+    'cccccccc',
+    'a session-<uuid> id falls back to the uuid prefix, not the constant session- prefix',
+  )
+  assert.equal(followupSourceTitle(null), '')
+
+  const workspace = { id: ' ws-shop ', title: ' Shop ', path: ' C:/work/Shop ' }
+  const summary = {
+    sessionId: 'aaaaaaaa-1111-4111-8111-111111111111',
+    origin: 'ordinary',
+    updatedAt: SOURCE_NOW,
+    blank: false,
+    projections: { values: { title: 'Fix checkout tests' } },
+  }
+  assert.deepEqual(followupSourceRow(summary, workspace), {
+    id: 'aaaaaaaa-1111-4111-8111-111111111111',
+    title: 'Fix checkout tests',
+    shortId: 'aaaaaaaa',
+    workspaceId: 'ws-shop',
+    workspaceTitle: 'Shop',
+    workspacePath: 'C:/work/Shop',
+    updatedAt: SOURCE_NOW,
+    blank: false,
+  })
+  assert.deepEqual(followupSourceRow({ sessionId: 'bbbbbbbb-2222-4222-8222-222222222222', blank: true, updatedAt: 'soon' }, undefined), {
+    id: 'bbbbbbbb-2222-4222-8222-222222222222',
+    title: 'bbbbbbbb',
+    shortId: 'bbbbbbbb',
+    updatedAt: null,
+    blank: true,
+  })
+  assert.equal(followupSourceRow({ sessionId: 'child-1', origin: 'subagent' }, workspace), null)
+  assert.equal(followupSourceRow({ sessionId: 'archived-1', archived: true }, workspace), null)
+  assert.deepEqual(followupSourceRow({ sessionId: 'ungrouped-1' }, { title: '', path: '   ' }), {
+    id: 'ungrouped-1', title: 'ungroupe', shortId: 'ungroupe', updatedAt: null, blank: false,
+  })
+})
+
+test('followupRecentSources sorts by updatedAt, omits blanks and takes at most five', () => {
+  const row = (id, updatedAt, extra = {}) => ({ id, title: 'Title ' + id, shortId: id.slice(0, 8), updatedAt, blank: false, ...extra })
+  const rows = [
+    row('id-1', 100), row('id-2', 500), row('id-3', 300), row('blank-6', 900, { blank: true }),
+    row('id-4', 200), row('id-0', 100), row('id-5', 400), row('id-7', null), row('id-8', 500),
+    row('archived', 999, { archived: true }), row('side', 998, { origin: 'side' }),
+  ]
+  const before = JSON.stringify(rows)
+  const top = followupRecentSources(rows)
+  assert.deepEqual(top.map(entry => entry.id), ['id-2', 'id-8', 'id-5', 'id-3', 'id-4'], 'newest first, ties by id, blanks and ineligible rows omitted')
+  assert.equal(JSON.stringify(rows), before, 'input array and row order are untouched')
+  assert.deepEqual(followupRecentSources(rows, 2).map(entry => entry.id), ['id-2', 'id-8'])
+  assert.deepEqual(followupRecentSources(rows, 0), [])
+  assert.deepEqual(
+    followupRecentSources(rows, 20).map(entry => entry.id),
+    ['id-2', 'id-8', 'id-5', 'id-3', 'id-4', 'id-0', 'id-1', 'id-7'],
+  )
+  assert.deepEqual(followupRecentSources('nope'), [])
+  assert.deepEqual(followupRecentSources([null, {}, { id: 'no-time' }]).map(entry => entry.id), ['no-time'])
+})
+
+test('followupSearchSources searches every eligible row case-insensitively', () => {
+  const rows = [
+    {
+      id: 'aaaaaaaa-1111-4111-8111-111111111111', title: 'Fix Checkout tests', shortId: 'aaaaaaaa',
+      workspaceId: 'ws-shop', workspaceTitle: 'Shop', workspacePath: 'C:/work/Shop', updatedAt: 5, blank: false,
+    },
+    {
+      id: 'bbbbbbbb-2222-4222-8222-222222222222', title: 'Review release notes', shortId: 'bbbbbbbb',
+      workspaceId: 'ws-docs', workspaceTitle: 'Docs', workspacePath: 'C:/work/Docs', updatedAt: 4, blank: false,
+    },
+    {
+      id: 'cccccccc-3333-4333-8333-333333333333', title: 'cccccccc', shortId: 'cccccccc',
+      workspaceId: 'ws-shop', workspaceTitle: 'Shop', workspacePath: 'C:/work/Shop', updatedAt: 3, blank: true,
+    },
+    {
+      id: 'dddddddd-4444-4444-8444-444444444444', title: 'Hidden child', shortId: 'dddddddd',
+      workspaceId: 'ws-shop', workspaceTitle: 'Shop', updatedAt: 9, blank: false, origin: 'subagent',
+    },
+    {
+      id: 'eeeeeeee-5555-4555-8555-555555555555', title: 'Archive me', shortId: 'eeeeeeee',
+      updatedAt: 9, blank: false, archived: true,
+    },
+  ]
+  const before = JSON.stringify(rows)
+  const ids = query => followupSearchSources(rows, query).map(row => row.id)
+  assert.deepEqual(ids('  CHECKOUT '), ['aaaaaaaa-1111-4111-8111-111111111111'])
+  assert.deepEqual(
+    ids('shop'),
+    ['aaaaaaaa-1111-4111-8111-111111111111', 'cccccccc-3333-4333-8333-333333333333'],
+    'workspace name, id and path match; blanks are searched; excluded rows never match',
+  )
+  assert.deepEqual(ids('WS-DOCS'), ['bbbbbbbb-2222-4222-8222-222222222222'])
+  assert.deepEqual(ids('C:/WORK/DOCS'), ['bbbbbbbb-2222-4222-8222-222222222222'])
+  assert.deepEqual(ids('CCCCCCCC'), ['cccccccc-3333-4333-8333-333333333333'])
+  assert.deepEqual(ids('hidden child'), [])
+  assert.deepEqual(ids('archive me'), [])
+  assert.deepEqual(ids('no such source'), [])
+  assert.deepEqual(ids('   '), [
+    'aaaaaaaa-1111-4111-8111-111111111111', 'bbbbbbbb-2222-4222-8222-222222222222', 'cccccccc-3333-4333-8333-333333333333',
+  ])
+  assert.equal(followupSearchSources(rows, undefined).length, 3)
+  assert.equal(JSON.stringify(rows), before)
+  assert.deepEqual(followupSearchSources(null, 'x'), [])
+})
+
+test('followupTitleNeedsId flags missing and duplicate titles', () => {
+  const row = (id, title, extra = {}) => ({ id, title, shortId: followupShortId(id), updatedAt: 1, blank: false, ...extra })
+  const unique = [row('aaaaaaaa-1', 'Alpha'), row('bbbbbbbb-2', 'Beta')]
+  assert.equal(followupTitleNeedsId(unique, unique[0]), false)
+  const duplicate = [...unique, row('cccccccc-3', '  alpha  ')]
+  assert.equal(followupTitleNeedsId(duplicate, duplicate[0]), true, 'case-insensitive trimmed duplicates need the short id')
+  assert.equal(followupTitleNeedsId(duplicate, duplicate[2]), true)
+  assert.equal(followupTitleNeedsId(duplicate, duplicate[1]), false)
+  assert.equal(followupTitleNeedsId([row('aaaaaaaa-1', ''), ...unique], row('aaaaaaaa-1', '')), true, 'a missing title needs the short id')
+  assert.equal(followupTitleNeedsId([], row('aaaaaaaa-1', 'aaaaaaaa')), true, 'the short-id fallback title is not a real title')
+  assert.equal(followupTitleNeedsId([], row('aaaaaaaa-1', 'AAAAAAAA')), true, 'the short-id fallback check ignores case')
+  assert.equal(followupTitleNeedsId([row('aaaaaaaa-1', 'Alpha')], row('aaaaaaaa-1', 'Alpha')), false, 'the same id is not its own duplicate')
+  assert.equal(
+    followupTitleNeedsId([...unique, row('dddddddd-4', 'Alpha', { origin: 'subagent' })], unique[0]),
+    false,
+    'ineligible rows do not create ambiguity',
+  )
+  assert.equal(followupTitleNeedsId(duplicate, null), false)
+  assert.equal(followupTitleNeedsId(duplicate, { title: 'No id' }), false)
+})
+
+test('followupShortId and followupWorkspaceLabel disambiguate labels', () => {
+  assert.equal(followupShortId('aaaaaaaa-1111-4111-8111-111111111111'), 'aaaaaaaa')
+  assert.equal(followupShortId('session-cccccccc-3333-4333-8333-333333333333'), 'cccccccc')
+  assert.equal(followupShortId('SESSION-CCCCCCCC-3333-4333-8333-333333333333'), 'CCCCCCCC')
+  assert.equal(followupShortId('  short-id  '), 'short-id')
+  assert.equal(followupShortId('abc'), 'abc')
+  assert.equal(followupShortId(undefined), '')
+  assert.equal(followupShortId(123), '')
+  const workspaces = [
+    { id: 'ws-1', title: 'Shop', path: 'C:/work/a/Shop' },
+    { id: 'ws-2', title: 'Shop', path: 'C:/work/b/Shop' },
+    { id: 'ws-3', title: 'Docs', path: 'C:/work/Docs' },
+    { id: 'ws-4', title: '', path: 'C:/work/plain' },
+    { id: 'ws-5', title: '', path: '' },
+  ]
+  assert.equal(followupWorkspaceLabel(workspaces[0], workspaces), 'Shop · C:/work/a/Shop')
+  assert.equal(followupWorkspaceLabel(workspaces[1], workspaces), 'Shop · C:/work/b/Shop')
+  assert.equal(followupWorkspaceLabel(workspaces[2], workspaces), 'Docs')
+  assert.equal(followupWorkspaceLabel(workspaces[3], workspaces), 'C:/work/plain')
+  assert.equal(followupWorkspaceLabel(workspaces[4], workspaces), 'ws-5')
+  assert.equal(followupWorkspaceLabel({ id: 'ws-6', title: 'Shop' }, workspaces), 'Shop', 'a namesake without a path stays compact')
+  assert.equal(followupWorkspaceLabel(null, workspaces), '')
+})
+
+test('pending, recent-history and clearable predicates follow the documented windows', () => {
+  for (const status of ['waiting', 'firing']) assert.equal(isFollowupPending(status), true, status)
+  for (const status of ['started', 'failed', 'cancelled', 'pending', '', undefined, null]) {
+    assert.equal(isFollowupPending(status), false, String(status))
+  }
+  assert.equal(isFollowupPending({ status: 'waiting' }), true)
+  assert.equal(isFollowupPending({ status: 'started' }), false)
+
+  const now = Date.parse('2026-12-22T12:00:00.000Z')
+  const HOUR = 60 * 60 * 1000
+  const iso = (ageMs) => new Date(now - ageMs).toISOString()
+  const started = (ageMs, overrides = {}) => ({
+    id: 'started-' + ageMs, status: 'started', promptAcceptedAt: iso(ageMs), updatedAt: iso(ageMs), createdAt: iso(ageMs), ...overrides,
+  })
+  const cancelled = (ageMs, overrides = {}) => ({
+    id: 'cancelled-' + ageMs, status: 'cancelled', updatedAt: iso(ageMs), createdAt: iso(ageMs), ...overrides,
+  })
+  const failed = (ageMs) => ({ id: 'failed-' + ageMs, status: 'failed', updatedAt: iso(ageMs), createdAt: iso(ageMs) })
+  const waiting = (ageMs) => ({ id: 'waiting-' + ageMs, status: 'waiting', updatedAt: iso(ageMs), createdAt: iso(ageMs) })
+
+  assert.equal(isFollowupHistoryEligible(started(2 * HOUR), now), true)
+  assert.equal(isFollowupHistoryEligible(started(FOLLOWUP_HISTORY_MS), now), true, 'the 24 h boundary is inclusive')
+  assert.equal(isFollowupHistoryEligible(started(FOLLOWUP_HISTORY_MS + 1), now), false)
+  assert.equal(isFollowupHistoryEligible(cancelled(3 * HOUR), now), true)
+  assert.equal(isFollowupHistoryEligible(cancelled(FOLLOWUP_HISTORY_MS + 1), now), false)
+  assert.equal(
+    isFollowupHistoryEligible({ id: 'accepted', status: 'started', promptAcceptedAt: iso(HOUR), updatedAt: iso(30 * 24 * HOUR) }, now),
+    true,
+    'started ages from promptAcceptedAt',
+  )
+  assert.equal(isFollowupHistoryEligible(failed(HOUR), now), false)
+  assert.equal(isFollowupHistoryEligible(waiting(HOUR), now), false)
+  assert.equal(isFollowupHistoryEligible({ id: 'firing', status: 'firing', updatedAt: iso(HOUR) }, now), false)
+  assert.equal(isFollowupHistoryEligible(started(HOUR), Number.NaN), false)
+  assert.equal(isFollowupHistoryEligible(null, now), false)
+
+  const DAY = 24 * HOUR
+  const records = [
+    started(2 * DAY), cancelled(3 * DAY), started(8 * DAY), cancelled(8 * DAY), failed(8 * DAY), waiting(8 * DAY),
+    { id: 'firing-old', status: 'firing', updatedAt: iso(8 * DAY), createdAt: iso(8 * DAY) },
+    started(FOLLOWUP_RETENTION_MS), cancelled(FOLLOWUP_RETENTION_MS + 1),
+    { id: 'broken', status: 'cancelled', updatedAt: 'not-a-date' }, null,
+  ]
+  assert.deepEqual(followupClearable(records, now), [
+    'started-' + 2 * DAY, 'cancelled-' + 3 * DAY, 'started-' + FOLLOWUP_RETENTION_MS,
+  ])
+  assert.deepEqual(followupClearable(records, Number.NaN), [])
+  assert.deepEqual(followupClearable(null, now), [])
+  assert.deepEqual(followupPruneTargets(records, now), [
+    'started-' + 8 * DAY, 'cancelled-' + 8 * DAY, 'cancelled-' + (FOLLOWUP_RETENTION_MS + 1),
+  ])
+  assert.deepEqual(followupPruneTargets(records, Number.NaN), [])
+  assert.deepEqual(followupPruneTargets(null, now), [])
+  assert.equal(isFollowupClearable(started(FOLLOWUP_RETENTION_MS), now), true)
+  assert.equal(isFollowupClearable(started(FOLLOWUP_RETENTION_MS + 1), now), false)
+})
+
+test('followupAttachmentSummary counts images and files for the preview', () => {
+  assert.deepEqual(followupAttachmentSummary({ images: [], files: [] }), { count: 0, imageCount: 0, fileCount: 0, labelKind: 'none' })
+  assert.deepEqual(followupAttachmentSummary({ images: [{}, {}], files: [] }), { count: 2, imageCount: 2, fileCount: 0, labelKind: 'images' })
+  assert.deepEqual(followupAttachmentSummary({ files: [{}] }), { count: 1, imageCount: 0, fileCount: 1, labelKind: 'files' })
+  assert.deepEqual(followupAttachmentSummary({ images: [{}], files: [{}, {}, {}] }), { count: 4, imageCount: 1, fileCount: 3, labelKind: 'mixed' })
+  assert.deepEqual(followupAttachmentSummary(null), { count: 0, imageCount: 0, fileCount: 0, labelKind: 'none' })
+  assert.deepEqual(
+    followupAttachmentSummary(mintedFollowup({ images: [FOLLOWUP_IMAGE], fileIds: ['stage-1', 'stage-2'] })),
+    { count: 3, imageCount: 1, fileCount: 2, labelKind: 'mixed' },
+  )
 })

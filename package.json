@@ -50,7 +50,7 @@
   },
   "scripts": {
     "build": "node scripts/build-client.mjs",
-    "test": "node test/core.test.mjs && node test/client.test.mjs && node test/host.test.mjs",
+    "test": "node test/core.test.mjs && node test/client.test.mjs && node test/host.test.mjs && node test/followup-host.test.mjs",
     "check": "node scripts/check.mjs"
   },
   "dsh": {

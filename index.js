@@ -21,12 +21,16 @@
 
 import { randomUUID } from 'node:crypto'
 import { defineDomain, domainTable } from '@deepseek-ai/dsh-storage-domain'
+import * as followupCore from './lib/core.js'
+import { createFollowupHost } from './lib/followup-host.js'
 import {
   AUTO_CONTINUE_MAX_CAP,
   CONTINUE_PROMPT,
   COMPATIBLE_VERSIONS,
   DOMAIN_NAME,
   DOMAIN_VERSION,
+  FOLLOWUP_DOMAIN_NAME,
+  FOLLOWUP_DOMAIN_VERSION,
   MAX_ERROR_CHARS,
   MAX_PENDING,
   MIN_LEAD_MS,
@@ -120,6 +124,17 @@ const domain = defineDomain({
   version: DOMAIN_VERSION,
   compatibleVersions: COMPATIBLE_VERSIONS,
   tables: { messages: domainTable({ parse: value => parseRecord(value) }) },
+})
+
+/**
+ * Follow-ups have their own durable domain. A failure here can never make the
+ * existing scheduled-message table unreadable; its lifecycle is owned by the
+ * small Host helper under lib/.
+ */
+const followupDomain = defineDomain({
+  name: FOLLOWUP_DOMAIN_NAME,
+  version: FOLLOWUP_DOMAIN_VERSION,
+  tables: { followups: domainTable({ parse: value => followupCore.parseFollowupRecord(value) }) },
 })
 
 /**
@@ -727,7 +742,11 @@ class Scheduler {
       /** @type {{ workspaceTitle?: string, sessionTitle?: string }} */
       const label = {}
       if (typeof named?.title === 'string' && named.title.length > 0) label.workspaceTitle = named.title
-      if (typeof summary?.title === 'string' && summary.title.length > 0) label.sessionTitle = summary.title
+      // Host SessionSummary has no top-level title; the title projection is
+      // the authoritative value, with the old field kept only as a fallback.
+      const projectedTitle = summary?.projections?.values?.title
+      if (typeof projectedTitle === 'string' && projectedTitle.trim().length > 0) label.sessionTitle = projectedTitle
+      else if (typeof summary?.title === 'string' && summary.title.length > 0) label.sessionTitle = summary.title
       return Object.keys(label).length === 0 ? undefined : label
     })
   }
@@ -1286,13 +1305,27 @@ async function recordsInScope(scheduler, scope) {
  * @param request - inbound request carrying scope and an optional workspaceId.
  */
 async function handleClearHistory(scheduler, request) {
-  const scope = readListScope(new URL(request.url, 'http://localhost'))
+  const url = new URL(request.url, 'http://localhost')
+  const scope = readListScope(url)
   if (scope.error !== undefined) return scope.error
+  // Old clients never sent this parameter, so their request and response keep
+  // exactly their old meaning. A client that can display settled follow-ups
+  // explicitly opts in to clearing them in the same scope.
+  const includeFollowups = url.searchParams.get('includeFollowups') === 'true'
   return await scheduler.exclusive(async () => {
     const table = await scheduler.table()
     const ids = historyTargets(await recordsInScope(scheduler, scope))
     for (const id of ids) await table.delete(id)
-    return jsonOk({ removed: ids.length })
+    if (!includeFollowups) return jsonOk({ removed: ids.length })
+    const followups = scheduler.followups
+    if (followups === undefined) return jsonOk({ removed: ids.length, followupsRemoved: 0, followupsFailed: 0, followupsUnavailable: true })
+    const settled = await followups.clearSettled(scope)
+    return jsonOk({
+      removed: ids.length,
+      followupsRemoved: settled.removed,
+      ...(settled.failed > 0 ? { followupsFailed: settled.failed } : {}),
+      ...(settled.unavailable === true ? { followupsUnavailable: true } : {}),
+    })
   })
 }
 
@@ -1704,6 +1737,17 @@ export function apply(ctx) {
 
   ctx.inject(['storageDomain', 'sessionController', 'connection', 'attachments', 'fileUploads', 'timer'], (scope) => {
     scheduler.ctx = scope
+    const followups = createFollowupHost(scope, followupCore, {
+      domainSpec: followupDomain,
+      readJsonBody,
+      resolveStagedFile: fileId => scheduler.stagedFile(fileId),
+      maxBodyBytes: MAX_CREATE_BODY_BYTES,
+      listTimeoutMs: LIST_TIMEOUT_MS,
+      deliveryTimeoutMs: DELIVERY_TIMEOUT_MS,
+      randomUUID,
+    })
+    scheduler.followups = followups
+    scope.effect(() => () => followups.dispose(), 'dsh-scheduled-message: stop follow-up observers and close their domain')
 
     scope.effect(() => () => {
       scheduler.stopping = true
@@ -1931,6 +1975,45 @@ export function apply(ctx) {
       fetch: async (request) => await handleAutoStop(scheduler, request),
     }))
 
+    // Follow-up sessions: own routes, own storage domain and own observers.
+    // The paths below /followups are distinct from every timed-message route.
+    routes.push(mount({
+      path: ROUTE_PREFIX + '/followups/sources',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => await followups.handleSources(request),
+    }))
+    routes.push(mount({
+      path: ROUTE_PREFIX + '/followups/create',
+      methods: ['POST'],
+      requestBody: 'streaming',
+      fetch: async (request) => await followups.handleCreate(request),
+    }))
+    routes.push(mount({
+      path: ROUTE_PREFIX + '/followups/list',
+      methods: ['GET'],
+      requestBody: 'buffered',
+      fetch: async (request) => await followups.handleList(request),
+    }))
+    routes.push(mount({
+      path: ROUTE_PREFIX + '/followups/cancel',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => await followups.handleCancel(request),
+    }))
+    routes.push(mount({
+      path: ROUTE_PREFIX + '/followups/retry',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => await followups.handleRetry(request),
+    }))
+    routes.push(mount({
+      path: ROUTE_PREFIX + '/followups/dismiss',
+      methods: ['POST'],
+      requestBody: 'buffered',
+      fetch: async (request) => await followups.handleDismiss(request),
+    }))
+
     scope.effect(() => () => Promise.all(routes.map(remove => remove().catch(() => undefined))),
       'dsh-scheduled-message: remove the HTTP routes')
 
@@ -1955,6 +2038,7 @@ export function apply(ctx) {
     // Deliver whatever came due while DSH was closed, then arm the timer.
     void scheduler.rearm()
     void scheduler.pump()
+    void followups.start()
   })
 }
 

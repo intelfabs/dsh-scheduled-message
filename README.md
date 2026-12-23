@@ -26,6 +26,7 @@ message: if its turn ends on a lost connection, the Host sends a bounded continu
 | **Alt+Enter** (Option+Enter on macOS) | Opens the same dialog. Registered as an editable-region shortcut, editable in Settings › Shortcuts. |
 | **Dialog** | Date, hour 1–12, minute, AM/PM, quick picks, a destination that starts on **New conversation** (one click back to **This conversation**), a "Sends …" summary, and an optional **Repeat** row. Backdrop/Escape close, focus returns to the composer. |
 | **Scheduled tab** | Every scheduled message, across every conversation, grouped by day. Hover actions: **Send now**, **Edit**, **Delete**. Failed rows show the reason plus **Retry**. |
+| **+ Queue new session** | On the **Scheduled** page. Queue a fresh conversation to start after a chosen source session finishes and becomes idle; it receives only the message and attachments you enter. |
 | **Editor** | Change the time, the text, images and files, and the destination — an existing conversation or a new one that is created when the message is due. Saves detect concurrent edits instead of overwriting them. |
 | **Strip** | Above the composer: `2 scheduled · next Fri, 14 Nov, 9:00 am`, expandable to rows with **Send now**, **Change time**, **Cancel**, **Retry**, and a **View all** link to the tab. |
 | **Status** | A settled record reads **Accepted**. DSH reports when it queues a prompt, not when the turn that carries it starts or finishes, so nothing claims the message was sent. Two messages to one conversation close together say so inline. |
@@ -33,7 +34,7 @@ message: if its turn ends on a lost connection, the Host sends a bounded continu
 | **Auto-continue if AI disconnects** | Optional per-message guard in the Schedule dialog and pending editor. Off by default; once ticked, choose **Once** (default), **2 times**, **3 times** or **5 times**. Only a scheduled turn that ends with a transport failure, timeout, closed stream or server outage triggers it. Unavailable with Repeat. |
 | **Peak-price hint** | When the chosen time lands in DeepSeek's peak window and the session runs a DeepSeek model, the dialog adds one orange line naming the window in your own time zone. Weekends and off-peak hours are half price. |
 | **Phone** | Bottom sheet under 640 px, 44 px targets, 16 px inputs (no zoom-on-focus), safe-area padding. |
-| **Theme** | Host tokens for every surface and text colour; the accent orange is the only literal colour. English and Chinese dictionaries ship complete. |
+| **Theme** | Host tokens for every surface and text colour; filled accent buttons keep the original orange `#F97316` (hover `#EA6A0C`) in light and dark. English and Chinese dictionaries ship complete. |
 
 ## The Scheduled tab
 
@@ -188,6 +189,65 @@ the plugin reopens. A guard whose scheduled prompt was already accepted and was 
 an "interrupted by a host restart" reason rather than risking a duplicate reply. DSH's optional
 Session auto-resume bundle is the right tool for turns interrupted by quitting the app.
 
+## Follow-up sessions
+
+On **Scheduled**, press **+ Queue new session**. The dialog watches a source conversation — by
+default the current ordinary, non-blank conversation when it can be validated — and queues a fresh
+new conversation in the source workspace (or a workspace you explicitly choose). The source
+determines **when**, not **what**: the new session receives only the message and attachments you
+enter, never the source transcript, final answer, model choice, subagents or composer draft.
+
+The Host declares the source finished only when all three gates hold for a full **3-second quiet
+window**: the latest own turn ended `completed` with non-whitespace final assistant text and no
+interruption; the live root and local descendants are idle with no child starting, executing or
+settling; and both inboxes, forwarded approvals/questions and armed active goals leave no pending
+work. A completed source can qualify right away but still waits the whole window. This is a one-shot
+trigger, not a schedule or a promise that the work succeeded.
+
+- **Source picker.** **Change** expands in place. **Latest sessions** lists up to five eligible
+  non-blank conversations newest first; when more eligible sessions exist, the filter searches every
+  eligible title, workspace and ID. **Session ID** resolves an exact pasted ID, including an older or
+  explicitly blank conversation, with a preview before selection. Subagent and side conversations and
+  archived conversations are excluded; ordinary and user-facing `rewind` sessions are accepted.
+- **Content and destination.** Text or at least one valid attachment suffices. Attach, paste, drop,
+  removable chips and upload progress reuse the editor's session-independent upload staging.
+  Attachments and text survive source or destination changes. The destination follows the source
+  until you explicitly pick one, then keeps your choice; an ungrouped source without an override
+  shows **Choose workspace**. Same-named workspaces include their paths.
+- **Timing and action.** The dialog explains which session is watched, whether it may start soon,
+  where the new session goes and that no chat history is copied. **Queuing…** locks duplicate
+  submits. A failed save keeps the full draft. Closing a dirty draft asks before discarding.
+- **Rows and states.** Active and failed follow-ups sit above the existing day groups, filtered by
+  **destination workspace**. **Open source** opens the watched conversation without changing it.
+  **Cancel** asks inline (**Keep waiting** / **Cancel follow-up**) and never stops the source or
+  deletes a conversation. Once claimed, the row reads **Starting the new session…** and cannot be
+  cancelled. **New session · Message accepted** means the destination accepted the prompt, not that
+  its model turn finished. **Retry** appears only when replay is safe; an ambiguous delivery offers
+  **Review** and never blindly resends. **Dismiss** removes only the failed list row.
+- **Opening and history.** Accepted and cancelled follow-ups stay in a collapsed **Recent
+  follow-ups** group for 24 hours, with **Open latest** and an **Open** action on each accepted row.
+  If you queued it in this visible, focused page and stayed on **Scheduled** with no dialog, draft or
+  pending action, a new acceptance can open automatically once; blur, hide, navigation, a scope
+  change, failure or another edit drops that intent. Manual **Open** never sends another prompt. With
+  no navigation service, use **Copy session ID**. There is no cross-tab reveal.
+
+The Host stores follow-ups in the isolated domain `dsh_scheduled_message_followups` (version 1,
+table `followups`); existing scheduled-message storage and old clients are untouched. Routes below
+`/api/dsh-scheduled-message` are `GET /followups/sources`, `POST /followups/create`,
+`GET /followups/list`, and `POST /followups/cancel`, `/followups/retry`, `/followups/dismiss`.
+**Clear history** from this client explicitly opts in to removing settled follow-ups in the same
+scope; old requests still clear only timed messages. Only `started` and `cancelled` follow-ups are
+clearable or age-pruned after seven days; failed rows stay until resolved or dismissed.
+
+Recovery is deliberately conservative. A winning claim is one durable `waiting → firing` row; the
+new session is created with an immutable proposed identity, its returned ID is saved before any
+prompt, and the prompt uses one request ID (`dsm-followup-<executionId>`) whose acceptance is checked
+in that destination's own log through the target's `agent/inbox/spliced` or `user/message` `rpcId`.
+An unexpected occupant, changed workspace or partial attach stops for review. Session creation,
+inbox acceptance and plugin writes are separate durability boundaries: this is not global
+exactly-once creation, durable model execution or task success. A crash after creation but before
+saving a returned ID may leave an unused blank.
+
 ## What it does not do
 
 - **No repeating messages with attachments.** The Automation service delivers text only, so the UI
@@ -201,10 +261,12 @@ Session auto-resume bundle is the right tool for turns interrupted by quitting t
   the model's durable history; the new turn relies on the continuation prompt and completed tool
   results. A silent stall may take DeepSeek's default five-minute stream-idle timeout to become a
   `TIMEOUT`. Automatic tries stop at the chosen budget and wait for the user.
-- **No polling.** The strip and the tab refresh on mount, after an action, on window focus, on
-  becoming visible, and once shortly after the next due time.
-- **No invented conversation names.** DSH's session list does not carry a title, so a destination
-  shows the workspace name and a short conversation id unless the build exposes a title.
+- **No polling.** The strip and timed-message tab refresh on mount, after an action, on window focus,
+  on becoming visible, and once shortly after the next due time. Only the visible **Scheduled** page
+  with pending follow-ups adds one non-overlapping follow-up-only refresh after about 3 seconds,
+  stopping when hidden, unmounted or idle and backing off on error.
+- **No invented conversation names.** A title comes from DSH's title projection when present; a
+  missing title or a duplicate uses a short ID, and workspace paths distinguish duplicate names.
 - **No attachment deletion.** Removing a chip drops the reference to the stored file; the bytes
   follow DSH's own attachment retention, because this build has no delete API.
 - **No claim that a message was delivered.** DSH accepts a prompt into a conversation's queue and
@@ -218,8 +280,9 @@ Session auto-resume bundle is the right tool for turns interrupted by quitting t
 ## Layout
 
 ```
-index.js              Host half: durable store, sixteen /api routes, timer, delivery,
+index.js              Host half: timed store, sixteen timed-message /api routes, timer, delivery,
                       auto-continue guards and turn watchers
+lib/followup-host.js  Host-only follow-up store/observer/window/claim/delivery/recovery helper
 client.js             browser bundle (generated — see scripts/build-client.mjs)
 client.src.js         browser half source: composer button, dialog, strip, Scheduled tab, editor
 lib/core.js           dependency-free shared logic: 12-hour clock, zone resolution, validation,
@@ -228,7 +291,8 @@ locale/en.json        English dictionary
 locale/zh.json        Chinese dictionary
 scripts/build-client.mjs   inlines lib/core.js + locale/*.json into client.js
 scripts/check.mjs     static gates (bundle freshness, locale coverage, exports, registrations)
-test/support/host-smoke.mjs     end-to-end Host test against in-memory services
+test/support/host-smoke.mjs     timed-message Host test against in-memory services
+test/followup-host.test.mjs     deterministic-clock follow-up Host smoke (gates, races, recovery)
 test/*.test.mjs       node --test suites
 docs/DETAIL.md        design notes, API evidence, and what is still unverified
 ```
@@ -242,6 +306,19 @@ npm run check     # static gates
 ```
 
 ## Status
+
+**Working tree after 0.6.0 (no version bump yet):** the **Follow-up sessions** feature described
+above is implemented. `npm test` passes 94 core tests, 52 client tests, the timed-message Host smoke
+(417 assertions) and the deterministic follow-up Host smoke; `npm run build` and `npm run check` pass
+with a fresh bundle and 331 complete keys in each dictionary. Implementation and tests ran in this
+working tree against the installed DSH 0.3.0-rc.4 source API. The verified build was also deployed
+into the desktop profile and exercised live in DeepSeek Harness: the dialog, source switching with
+draft/override retention, queued waiting notice, 3-second delivery, guarded auto-open, a real model
+reply in the newly created conversation, recent history, manual **Open**, inline **Keep waiting** /
+**Cancel follow-up**, and **Clear history** removing the two settled test rows while leaving the
+created conversation intact. Still not manually exercised: dark theme, 320 px/phone keyboard,
+screen reader, two visible tabs, attachments through the native picker, hard crash, and a delivery
+after closing all tabs ([`docs/DETAIL.md` §11](docs/DETAIL.md#11-followup-sessions)).
 
 `0.6.0`. 69 core tests, 33 client tests, one Host smoke scenario with 405 assertions, the static
 gates and bundle freshness all pass. The 0.6.0 changes add automatic continuation; they have been

@@ -824,7 +824,8 @@ Detection is event-driven; there is no polling or provider connectivity probe.
 timer. `POST /auto-stop {id}` drops the watch and sets a delivered `armed`/`waiting`/`sending`/
 `exhausted` guard to `stopped`; it does not cancel an already-running model turn. The client maps
 `not-auto`, `not-exhausted`, `not-active`, `auto-limit`, `invalid-auto-continue` and
-`auto-continue-with-repeat` to localized errors. The Host owns 16 routes in total now.
+`auto-continue-with-repeat` to localized errors. The timed-message half owns 16 routes in total;
+the separate follow-up routes in §11 live alongside them without changing these handlers.
 
 ### 10.4 Deliberate limits
 
@@ -857,3 +858,170 @@ completion, exact prompt and request id, waiting timer, one-attempt exhaustion, 
 Continue once more, manual stop, auth termination, newer-input cancellation, removed queued prompt,
 prompt rejection, aged visibility, history protection. These pass under the stubbed storage domain;
 a live Desktop click-through and an authenticated real disconnect are still human checks.
+
+<a id="11-followup-sessions"></a>
+## 11. Follow-up sessions (post-0.6.0 working tree)
+
+This section documents the delivered follow-up feature without changing the package version or the
+timed-message domain. The source-verified Host facts that constrain it are in
+[`FOLLOWUP-VERIFIED.md`](FOLLOWUP-VERIFIED.md).
+
+### 11.1 Shape and persistence
+
+- `lib/followup-host.js` is Host-only and dependency-free. `index.js` builds it inside the existing
+  storage/controller/connection/attachments/fileUploads/timer scope, passes the pure core namespace,
+  the follow-up domain spec, body reader and staged-upload resolver, registers six routes and starts
+  the observer. Its `dispose()` removes listeners, cancels timers, aborts observations/deliveries
+  and closes its domain; the timed `Scheduler` is untouched.
+- Domain `dsh_scheduled_message_followups`, version 1, table `followups`, is separate from the
+  existing `dsh_scheduled_message` v2 `messages` table. Every read/write is normalized by
+  `parseFollowupRecord` (durable attachment refs only, immutable IDs, status invariants, bounded
+  error). `MAX_PENDING = 100` applies only to `waiting` + `firing`. Only `started` and `cancelled`
+  are clearable or pruned after seven days; failed stays until resolved or dismissed.
+- Routes under `/api/dsh-scheduled-message`: `GET /followups/sources` (optional exact `?sessionId=`),
+  `POST /followups/create`, `GET /followups/list` (same `scope=all|workspace&workspaceId=` as the
+  timed list, filtered by destination workspace), and `POST /followups/cancel`, `/retry`, `/dismiss`
+  with `{id, updatedAt}`. Guarded conflicts include the actual fresh `error.current` row.
+  `POST /clear-history` keeps its old request/response exactly; `includeFollowups=true` explicitly
+  opts into removing settled follow-ups in the same scope and returns `followupsRemoved` plus
+  `followupsFailed` on partial failure.
+- Shared pure helpers in `lib/core.js` cover create validation, canonical SHA-256 submission digest,
+  strict record parse/mint, guarded transitions, source eligibility/title/search/short-ID rules,
+  history/clearable/prune predicates and attachment summaries. The browser bundle inlines the same
+  core namespace.
+
+### 11.2 Create and attachment flow
+
+`validateFollowupCreate` requires a concrete source session ID, concrete destination workspace ID,
+UUID submission ID and real IANA zone; text or at least one attachment suffices. The Host checks the
+source against fresh Session summaries/archive/origin and the destination against workspace
+membership. Concurrent/replayed saves are coalesced by `id` in memory before resolving attachments;
+an existing row with the same digest is returned unchanged and conflicting reuse is refused. Staged
+`fileIds` come from the existing session-independent `/upload` table and must still be live; images
+are saved through `attachments.saveImages`. Only durable refs are stored. At delivery, text is
+included if nonempty, images are re-read, and files are re-staged with `uploadStream` using the
+**actual** destination session ID.
+
+### 11.3 Trigger: C1-C3 and the quiet window
+
+One event-driven driver per watched root; signals only bump generation/cancel timers/coalesce a
+check. No global polling. A shared `sessionQuery.observeSession` read is bounded and backwards from
+`cursor + 1`; it ignores inherited history and non-append surface events. C1 requires the latest own
+turn boundary to be `turn/end` with `reason.kind === 'completed'`, paired with its own
+`turn/start`, and the turn's last appended assistant message to contain non-whitespace visible
+`text` and not `interrupted`. Reasoning/tool blocks, earlier steps/turns, inherited text, synthetic
+interrupted closers and replacements never count.
+
+C2/C3 combine `sessionController.state` (`pendingInput`, `running`, `active`, `queue`) with exact
+live Agents (`agents.get/list` + `subagents.rootOf`), live inboxes, `goals.get(agent)` and the
+durable `inbox` projection for cold sources/reachable cold continuable children. Input requests
+outrank generic activity. An armed active goal blocks between rounds. A service that is absent
+means parent-only checks; a present but failing/unreadable branch is `unverified`, never quiet.
+`waitForTreeWork(root)` runs outside all locks; `true` forces a fresh check. Cold revisions/cursors,
+live `seq === cursor + 1`, exact Agent identity and changed membership must still match after every
+await. Pending-input/unknown/armed-goal blocks use a cancellable per-root 2–30 s backoff because
+silent clearance is not otherwise observable; real signals stop it.
+
+Only after C1-C3 pass does an entry get a per-record quiet deadline `now + 3000 ms`. A second entry
+neither resets nor inherits the first's deadline. Expiry triggers the full read again; generation
+and live/cold facts are rechecked at the head of the follow-up write chain. Claim is one guarded
+`waiting → firing` update (expected status + `updatedAt`), incrementing `attempts` and setting
+`claimedAt`. Returning an existing firing row never wins. Ready entries for one root are claimed in
+`createdAt`, then ID, order. Cancel uses the same guard; only waiting can cancel. No follow-up work
+holds the timed-message `Scheduler.exclusive` lock.
+
+### 11.4 Delivery, acceptance and recovery
+
+1. A firing row without `newSessionId` reconciles the immutable proposal first: a verified blank
+   already attached to the target workspace is adopted; an absent proposal is created with that
+   proposal; an occupied/unexpected, changed-workspace or partial-attach session stops for Review.
+   The returned actual ID is persisted before any prompt; if that write fails, nothing is prompted
+   and the durable firing row is reconciled on reopen.
+2. Before prompting (including on recovery) the Host searches the target's own suffix for
+   `agent/inbox/spliced` insertions or `user/message` events whose `source.rpcId` equals
+   `dsm-followup-<executionId>`. Existing acceptance marks `started` without another prompt, even if
+   attachments are now missing. Copied history and text equality never count.
+3. The target workspace/archive/membership and saved attachments are verified, content is rebuilt,
+   and an acceptance listener is installed before `sessionController.prompt({sessionId, requestId,
+   mode:'queue', content, clientTimeZone}, signal)`. Acceptance is recorded only for
+   `{accepted:true}` or exact `rpcId` evidence; a repeated known request ID returns acceptance only
+   in that target. Missing response, definite rejection and timeout are distinguished. If the
+   optional `sessions.flush` is present it is asked to checkpoint the target after acceptance.
+4. `started` is written only with `promptAcceptedAt` and an actual `newSessionId`; its UI means
+   **message accepted**, not model completion. Definite pre-admission prompt rejection is safely
+   retryable with the same execution/proposal/request IDs. Ambiguous ownership or unconfirmed
+   delivery is failed for Review, never blind-resent. Dismiss deletes only a failed row. Started and
+   cancelled rows never deliver again. Recovery is:
+   `waiting` recheck from scratch; `firing` reconcile/create-or-verify the proposal or use only the
+   stored actual target and same request ID; `failed` before claim Retry back to waiting and all gates;
+   `failed` after claim only when Host reports `recoveryAction:'retry'`.
+
+The honest guarantee is one winning claim per attempt and idempotent prompt admission in the same
+surviving target log. Session creation, inbox acceptance and plugin writes are separate persistence
+boundaries, so this is not global exactly-once creation or durable execution/task success. A crash
+after creation but before saving a different returned ID can leave an unused blank.
+
+### 11.5 Client, scoped page and guarded auto-open
+
+The Scheduled page keeps every timed group and adds **+ Queue new session**, a compact active/failed
+follow-up section above the day groups, destination-scoped counts and Clear history, and collapsed
+**Recent follow-ups** for accepted/cancelled rows from the last 24 hours with **Open latest**.
+Rows distinguish waiting reasons, firing, started (accepted), failed Retry/Review and cancelled.
+Cancel is inline confirm; stale actions refresh to actual state. New acceptance shows a quiet
+**Open** notice and never steals focus. Only a tab that queued the in-scope row and stayed visible,
+focused and on the Scheduled panel with no dialog/draft/action may consume an in-memory intent and
+open once when that row becomes started. Intent is dropped on blur/hide/navigation/scope change/edit/
+failure/reconnect/unmount; no Host reveal endpoint or cross-tab intent exists. With no optional
+`uiWorkspace`, Open becomes Copy session ID.
+
+The dialog preselects only a uniquely retained non-blank main-view session validated by the Host.
+Source selection uses the latest-five or exact-ID modes with loading/error+Retry/empty/no-match
+states and stale-response protection. Text and attachments survive source/destination changes;
+workspace follows the source until explicitly overridden; upload pending/failed/expired states
+block partial submission. The bundle is generated from `client.src.js + lib/core.js + locale/*.json`;
+both locales are complete. English/Chinese, light/dark, phone width, zoom and real screen-reader
+passes that require a human/Desktop session are not claimed as executed here.
+
+### 11.6 Tests and evidence
+
+- `test/core.test.mjs`: existing 69 plus 25 follow-up tests (validation, digest, strict record,
+  transitions, source rules, retention).
+- `test/followup-host.test.mjs`: deterministic fake-clock Host smoke against the real `index.js`,
+  covering passive source/title/filter/lookup and list failure, create replay/conflict/attachment-
+  only/expiry, W−1/W boundaries and independent entry deadlines, completed/stopped/open/interrupted/
+  inherited/replacement/empty/whitespace classification, later success, parked parent/child/cold
+  inbox, approval silent clearance via backoff, armed goal/disarm, idle vs running vs unreadable
+  subagent service, historical one-shot, accepted evidence vs lost response vs no evidence vs
+  timeout, parent-only/unavailable profile, FIFO, destination-workspace scope, clear opt-in,
+  returned-actual-ID persistence, reused blank, occupied proposal Review, archived target,
+  pre-claim archive Retry, staged expiry, and reopen reconciliation from target `rpcId` evidence.
+  Failure-injection coverage is in-process state injection; a real hard-crash profile is not claimed.
+- `test/client.test.mjs`, `npm run build`, `npm run check`: see final handoff for exact counts.
+- **Live desktop pass (executed after implementation):** the verified files were deployed into
+  `~/.dsh/profiles/desktop/node_modules/dsh-scheduled-message` (old copy preserved under
+  `.backup/desktop-plugin-before-followup-*`) and the plugin was reloaded via its enabled toggle.
+  On the restarted Desktop, the Scheduled page showed **+ Queue new session**; the dialog
+  preselected the unique current main-view session, expanded the source picker in place with
+  published titles/workspaces/relative times, preserved the typed draft and explicit
+  `default-workspace` override across a source change, and showed the already-answered timing hint.
+  Submitting a completed source produced `Follow-up queued. Stay here to open it automatically.`,
+  the active row with `Checking that work has finished…`, then **guarded auto-open** switched to
+  the new conversation, which contained only the entered message and received the real model reply
+  `follow-up live test ok`. Recent follow-ups then showed **New session · Message accepted** and
+  manual **Open** returned to that same conversation without a second prompt. On-disk
+  `dsh_scheduled_message_followups.json` recorded `started`, attempts 1, immutable actual/proposed
+  ID, rpcId-derived acceptance time. A second entry watching the still-running test conversation
+  stayed `Waiting for an answer`; **Cancel** expanded inline **Keep waiting** / **Cancel follow-up**,
+  Keep waiting left it active, and confirmation wrote `cancelled` with attempts 0 and no claim.
+  **Clear history** confirmed the explicit settled-follow-up wording, removed exactly 2 rows,
+  displayed `Cleared 2 finished follow-ups`, and left zero follow-up rows; the created conversation
+  remained. The test conversation remains in `default-workspace` as the intentional trace.
+- Not manually exercised in this pass: dark theme, 320 px/phone keyboard, 200% zoom, actual screen
+  reader announcements, attachments through the native file picker, two visible tabs, hard crash,
+  and close-all-tabs background delivery. Those remain human checks.
+- **Accent colour decision (user-requested):** filled accent controls (`.dsm-btn`, `.dsm-seg-on`)
+  use the original `#F97316` with `#EA6A0C` hover and white labels in both colour schemes, restoring
+  the pre-follow-up look. Darker adaptive accent values remain only on accent text, soft backgrounds
+  and borders. This intentionally keeps the historical button contrast (white on `#F97316` is
+  2.80:1; hover 3.20:1) instead of the 4.5:1 target for those filled buttons; the client test pin
+  prevents the darker background tokens from returning accidentally.

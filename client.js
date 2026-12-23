@@ -1458,7 +1458,983 @@ function deepSeekPeakNotice({ instantMs, modelName, timeZone } = {}) {
   return { windows: describePeakWindows(instantMs, timeZone) }
 }
 
-return { NS, DOMAIN_NAME, MIN_LEAD_MS, MAX_TEXT_CHARS, MAX_IMAGES, MAX_PENDING, MAX_TITLE_CHARS, MAX_TIMER_DELAY_MS, LATE_THRESHOLD_MS, RETENTION_MS, DOMAIN_VERSION, COMPATIBLE_VERSIONS, RECORD_STATUSES, MAX_ERROR_CHARS, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGE_BYTES, SENT_WINDOW_MS, CONFLICT_WINDOW_MS, REPEAT_FREQUENCIES, CONTINUE_PROMPT, AUTO_CONTINUE_CHOICES, AUTO_CONTINUE_MAX_CAP, AUTO_CONTINUE_FAILURE_CODES, AUTO_CONTINUE_DELAYS_MS, AUTO_CONTINUE_STATES, pad2, toMeridiem, to24Hour, formatClock, parseLocalDate, isValidTimeZone, localParts, zoneOffsetMs, wallClockToInstant, buildRrule, skipsShortMonths, summariseTitle, validateCreateRequest, migrateRecord, parseRecord, nextUpdatedAt, resolveSessionId, validateTarget, estimateBase64Bytes, checkMessageContent, validateMessageContent, validateMerged, validateUpdateRequest, isAutoContinueFailure, autoContinueRetryDelayMs, autoContinueUnresolved, earliestAutoContinue, earliestPending, timerDelay, isLate, pruneTargets, historyTargets, pendingSummary, dayLabel, sortPendingRecords, sameConversationConflict, groupRecords, countPending, describeDue, describeZone, DEEPSEEK_PEAK_UTC_MINUTES, isDeepSeekPeak, isDeepSeekModel, describePeakWindows, deepSeekPeakNotice }
+// ---------------------------------------------------------------- follow-up sessions
+
+/**
+ * Durable storage domain for queued follow-up sessions.
+ *
+ * It is deliberately separate from {@link DOMAIN_NAME}: existing scheduled
+ * messages, their v1/v2 records and their statuses stay untouched, and an old
+ * client clearing history cannot delete rows it does not understand.
+ */
+const FOLLOWUP_DOMAIN_NAME = 'dsh_scheduled_message_followups'
+
+/** Schema version of the follow-up domain. */
+const FOLLOWUP_DOMAIN_VERSION = 1
+
+/** Table inside {@link FOLLOWUP_DOMAIN_NAME}. */
+const FOLLOWUP_TABLE = 'followups'
+
+/** Every follow-up status, in lifecycle order. */
+const FOLLOWUP_STATUSES = Object.freeze(['waiting', 'firing', 'started', 'failed', 'cancelled'])
+
+/** Quiet time a source and its live descendants must stay finished before a claim. */
+const FOLLOWUP_STABILITY_WINDOW_MS = 3_000
+
+/** Most `waiting` and `firing` follow-ups the Host keeps at once. */
+const FOLLOWUP_MAX_PENDING = 100
+
+/** How long an accepted or cancelled follow-up stays in the recent-history group. */
+const FOLLOWUP_HISTORY_MS = 24 * 60 * 60 * 1000
+
+/** How long a started or cancelled follow-up may remain before pruning. */
+const FOLLOWUP_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
+
+/** Longest stored diagnostic on a followed-up record. */
+const FOLLOWUP_MAX_ERROR_CHARS = 500
+
+/** Prefix of the idempotent prompt request id: prefix + `executionId`. */
+const FOLLOWUP_REQUEST_PREFIX = 'dsm-followup-'
+
+/** Longest failure category kept on a failed record. */
+const FOLLOWUP_MAX_FAILURE_CODE_CHARS = 64
+
+/** Every action {@link transitionFollowup} understands. */
+const FOLLOWUP_ACTIONS = Object.freeze([
+  'claim', 'complete', 'accept', 'markPromptAccepted', 'reconcileSession', 'fail', 'retry', 'cancel', 'dismiss',
+])
+
+const FOLLOWUP_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+const FOLLOWUP_PROPOSED_PATTERN = /^session-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+const FOLLOWUP_DIGEST_PATTERN = /^[0-9a-f]{64}$/
+
+const FOLLOWUP_RECOVERY_ACTIONS = Object.freeze(['retry', 'review'])
+
+const SHA256_K = Object.freeze([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+])
+
+/**
+ * SHA-256 of one text, UTF-8 encoded. Pure JavaScript so the browser bundle
+ * gets the same digest as the Host without importing `node:crypto`.
+ * @param text - text to hash.
+ * @returns the lowercase hex digest.
+ */
+function sha256Hex(text) {
+  const bytes = new TextEncoder().encode(text)
+  const total = Math.ceil((bytes.length + 9) / 64) * 64
+  const padded = new Uint8Array(total)
+  padded.set(bytes)
+  padded[bytes.length] = 0x80
+  const bitLength = bytes.length * 8
+  const view = new DataView(padded.buffer)
+  view.setUint32(total - 8, Math.floor(bitLength / 0x1_0000_0000))
+  view.setUint32(total - 4, bitLength >>> 0)
+  const hash = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+  const words = new Array(64)
+  const rotate = (value, bits) => ((value >>> bits) | (value << (32 - bits))) >>> 0
+  for (let offset = 0; offset < total; offset += 64) {
+    for (let index = 0; index < 16; index += 1) {
+      const at = offset + index * 4
+      words[index] = ((padded[at] << 24) | (padded[at + 1] << 16) | (padded[at + 2] << 8) | padded[at + 3]) >>> 0
+    }
+    for (let index = 16; index < 64; index += 1) {
+      const s0 = (rotate(words[index - 15], 7) ^ rotate(words[index - 15], 18) ^ (words[index - 15] >>> 3)) >>> 0
+      const s1 = (rotate(words[index - 2], 17) ^ rotate(words[index - 2], 19) ^ (words[index - 2] >>> 10)) >>> 0
+      words[index] = (words[index - 16] + s0 + words[index - 7] + s1) >>> 0
+    }
+    let [a, b, c, d, e, f, g, h] = hash
+    for (let index = 0; index < 64; index += 1) {
+      const s1 = (rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25)) >>> 0
+      const choice = ((e & f) ^ (~e & g)) >>> 0
+      const temp1 = (h + s1 + choice + SHA256_K[index] + words[index]) >>> 0
+      const s0 = (rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22)) >>> 0
+      const majority = ((a & b) ^ (a & c) ^ (b & c)) >>> 0
+      const temp2 = (s0 + majority) >>> 0
+      h = g
+      g = f
+      f = e
+      e = (d + temp1) >>> 0
+      d = c
+      c = b
+      b = a
+      a = (temp1 + temp2) >>> 0
+    }
+    hash[0] = (hash[0] + a) >>> 0
+    hash[1] = (hash[1] + b) >>> 0
+    hash[2] = (hash[2] + c) >>> 0
+    hash[3] = (hash[3] + d) >>> 0
+    hash[4] = (hash[4] + e) >>> 0
+    hash[5] = (hash[5] + f) >>> 0
+    hash[6] = (hash[6] + g) >>> 0
+    hash[7] = (hash[7] + h) >>> 0
+  }
+  return hash.map(word => word.toString(16).padStart(8, '0')).join('')
+}
+
+/**
+ * Deterministic submission digest for one normalized create request.
+ *
+ * The canonical form is a JSON array of the semantic fields in a fixed order:
+ * `sourceSessionId`, `targetWorkspaceId`, `text`, every image's
+ * `[mediaType, data, name|null]` in order, the sorted unique `fileIds`, and
+ * `timeZone`. The submission `id` is the record key and is excluded, as are
+ * timestamps and unknown fields. Reordering `fileIds` is non-semantic and
+ * yields the same digest; image order is kept because the message shows it.
+ * @param normalized - a value from {@link validateFollowupCreate}, or the same semantic fields.
+ * @returns the lowercase hex SHA-256 digest.
+ */
+function followupDigest(normalized) {
+  const input = isPlainObject(normalized) ? normalized : {}
+  const images = Array.isArray(input.images) ? input.images : []
+  const fileIds = Array.isArray(input.fileIds) ? input.fileIds : []
+  const canonical = JSON.stringify([
+    typeof input.sourceSessionId === 'string' ? input.sourceSessionId : '',
+    typeof input.targetWorkspaceId === 'string' ? input.targetWorkspaceId : '',
+    typeof input.text === 'string' ? input.text : '',
+    images.map(image => [
+      typeof image?.mediaType === 'string' ? image.mediaType : '',
+      typeof image?.data === 'string' ? image.data : '',
+      typeof image?.name === 'string' && image.name.length > 0 ? image.name : null,
+    ]),
+    [...new Set(fileIds.filter(id => typeof id === 'string'))].sort(),
+    typeof input.timeZone === 'string' ? input.timeZone : '',
+  ])
+  return sha256Hex(canonical)
+}
+
+function followupUuid(value) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim().toLowerCase()
+  return FOLLOWUP_UUID_PATTERN.test(text) ? text : undefined
+}
+
+function followupProposed(value) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim().toLowerCase()
+  return FOLLOWUP_PROPOSED_PATTERN.test(text) ? text : undefined
+}
+
+function followupTrimmedId(value) {
+  if (typeof value !== 'string') return undefined
+  const text = value.trim()
+  return text.length > 0 ? text : undefined
+}
+
+function followupErrorText(error) {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Build the immutable proposed session id for one execution.
+ * @param executionId - a UUID minted by the Host.
+ * @returns `session-<uuid>`; throws for anything that is not a UUID.
+ */
+function followupProposedSessionId(executionId) {
+  const id = followupUuid(executionId)
+  if (id === undefined) throw new Error('a proposed session needs a UUID')
+  return 'session-' + id
+}
+
+/**
+ * The idempotent prompt request id for one follow-up execution.
+ * @param recordOrExecutionId - a stored follow-up record or its `executionId`.
+ * @returns exactly `dsm-followup-` + `executionId`.
+ */
+function followupRequestId(recordOrExecutionId) {
+  const executionId = typeof recordOrExecutionId === 'string'
+    ? recordOrExecutionId
+    : isPlainObject(recordOrExecutionId) ? recordOrExecutionId.executionId : undefined
+  if (typeof executionId !== 'string' || executionId.trim().length === 0) {
+    throw new Error('executionId is required for a follow-up request id')
+  }
+  return FOLLOWUP_REQUEST_PREFIX + executionId
+}
+
+/**
+ * Validate and normalize one `POST /followups/create` request.
+ *
+ * Pure and independent of the clock: a replay of the same submission validates
+ * to the same value and {@link followupDigest} at any later time. Unlike the
+ * scheduled-message create path there is no default source or workspace; both
+ * must be concrete, and the destination is never inferred from the source.
+ * @param payload - untrusted request body.
+ * @param nowMs - accepting clock; accepted for signature parity, unused because no field depends on it.
+ * @returns normalized input with `submissionDigest`, or `{ ok: false, code, message }`.
+ */
+function validateFollowupCreate(payload, nowMs) {
+  void nowMs
+  const fail = (code, message) => ({ ok: false, code, message })
+  if (!isPlainObject(payload)) return fail('invalid-request', 'The request body must be an object.')
+  const id = followupUuid(payload.id)
+  if (id === undefined) return fail('invalid-id', 'id must be a UUID.')
+  const sourceSessionId = followupTrimmedId(payload.sourceSessionId)
+  if (sourceSessionId === undefined) {
+    return fail('invalid-source-session-id', 'sourceSessionId must be a concrete session id.')
+  }
+  const targetWorkspaceId = followupTrimmedId(payload.targetWorkspaceId)
+  if (targetWorkspaceId === undefined) {
+    return fail('invalid-target-workspace-id', 'targetWorkspaceId must be a concrete workspace id.')
+  }
+  if (!isValidTimeZone(payload.timeZone)) {
+    return fail('invalid-time-zone', 'timeZone must be an IANA zone name or UTC.')
+  }
+  const rawText = payload.text === undefined ? '' : payload.text
+  if (typeof rawText !== 'string') return fail('invalid-text', 'text must be a string.')
+  if (rawText.length > MAX_TEXT_CHARS) {
+    return fail('text-too-long', 'A message may carry at most ' + MAX_TEXT_CHARS + ' characters.')
+  }
+  const text = rawText.trim()
+
+  const checkedImages = checkContent({ images: payload.images }, {}, false)
+  if (!checkedImages.ok) return fail(checkedImages.code, checkedImages.message)
+  const images = checkedImages.value.images
+
+  // Upload receipts and staged file objects die with their tab or session;
+  // a follow-up stores only durable refs, so it accepts only staging ids here.
+  for (const key of ['fileReceipts', 'files']) {
+    const legacy = payload[key]
+    if (legacy === undefined || legacy === null) continue
+    if (!Array.isArray(legacy) || legacy.length > 0) {
+      return fail('invalid-file-ids', 'Send staged fileIds; upload receipts and file objects are not accepted.')
+    }
+  }
+  const rawFileIds = payload.fileIds === undefined ? [] : payload.fileIds
+  if (!Array.isArray(rawFileIds)) {
+    return fail('invalid-file-ids', 'fileIds must be an array of staged file ids.')
+  }
+  const fileIds = []
+  for (const entry of rawFileIds) {
+    const fileId = followupTrimmedId(entry)
+    if (fileId === undefined) {
+      return fail('invalid-file-ids', 'Every fileIds entry must be a non-empty staging id string.')
+    }
+    if (!fileIds.includes(fileId)) fileIds.push(fileId)
+  }
+
+  if (text.length === 0 && images.length === 0 && fileIds.length === 0) {
+    return fail('empty', 'Type a message or attach something first.')
+  }
+  const normalized = {
+    id,
+    sourceSessionId,
+    targetWorkspaceId,
+    text,
+    images,
+    fileIds,
+    timeZone: payload.timeZone,
+  }
+  return { ok: true, value: { ...normalized, submissionDigest: followupDigest(normalized) } }
+}
+
+function normalizedFollowupRefs(refs, key) {
+  if (refs === undefined || refs === null) return []
+  if (!Array.isArray(refs)) throw new Error(key + ' must be an array')
+  return refs.map((ref) => {
+    if (!isPlainObject(ref)) throw new Error(key + ' entries must be objects')
+    if (Object.prototype.hasOwnProperty.call(ref, 'receiptId')) {
+      throw new Error(key + ' entries must be durable attachment refs, not upload receipts')
+    }
+    if (Object.prototype.hasOwnProperty.call(ref, 'data')) {
+      throw new Error(key + ' entries must be durable attachment refs, not inline data')
+    }
+    if (typeof ref.attachmentId !== 'string' || ref.attachmentId.trim().length === 0) {
+      throw new Error(key + ' entries need an attachmentId')
+    }
+    if (ref.bytes !== undefined && (!Number.isFinite(ref.bytes) || ref.bytes < 0)) {
+      throw new Error(key + ' bytes must be a non-negative number')
+    }
+    return { ...ref }
+  })
+}
+
+/**
+ * Validate and normalize one stored follow-up record.
+ *
+ * This is the follow-up table's `parse`: every read and write passes through
+ * it. Identities are immutable and normalized; attachments must be durable
+ * refs (`attachmentId`), never upload receipts or inline base64; failure
+ * detail is bounded by `maxErrorChars`; and optional state fields must agree
+ * with the status (a `firing` row has a claim and an attempt, a `started` row
+ * has a new session id and prompt acceptance, a pre-claim failure has none of
+ * those). Unknown fields are dropped.
+ * @param raw - untrusted stored record.
+ * @param options - `maxErrorChars`, the longest kept diagnostic; 500 by default.
+ * @returns the normalized follow-up record.
+ * @throws Error when the record is structurally invalid.
+ */
+function parseFollowupRecord(raw, options) {
+  const maxErrorChars = Number.isInteger(options?.maxErrorChars) && options.maxErrorChars >= 0
+    ? options.maxErrorChars
+    : FOLLOWUP_MAX_ERROR_CHARS
+  if (!isPlainObject(raw)) throw new Error('a follow-up record must be an object')
+  const id = followupUuid(raw.id)
+  if (id === undefined) throw new Error('id must be a UUID')
+  if (typeof raw.submissionDigest !== 'string') throw new Error('submissionDigest must be a digest')
+  const submissionDigest = raw.submissionDigest.trim().toLowerCase()
+  if (!FOLLOWUP_DIGEST_PATTERN.test(submissionDigest)) {
+    throw new Error('submissionDigest must be a 64-character hex digest')
+  }
+  const executionId = followupUuid(raw.executionId)
+  if (executionId === undefined) throw new Error('executionId must be a UUID')
+  const proposedSessionId = followupProposed(raw.proposedSessionId)
+  if (proposedSessionId === undefined) throw new Error('proposedSessionId must be session-<uuid>')
+  if (!FOLLOWUP_STATUSES.includes(raw.status)) throw new Error('unknown status ' + String(raw.status))
+  const status = raw.status
+  const sourceSessionId = followupTrimmedId(raw.sourceSessionId)
+  if (sourceSessionId === undefined) throw new Error('sourceSessionId must be a non-empty string')
+  const targetWorkspaceId = followupTrimmedId(raw.targetWorkspaceId)
+  if (targetWorkspaceId === undefined) throw new Error('targetWorkspaceId must be a non-empty string')
+  const text = raw.text === undefined || raw.text === null ? '' : raw.text
+  if (typeof text !== 'string') throw new Error('text must be a string')
+  if (text.length > MAX_TEXT_CHARS) throw new Error('text is too long')
+  const images = normalizedFollowupRefs(raw.images, 'images')
+  if (images.length > MAX_IMAGES) throw new Error('images may carry at most ' + MAX_IMAGES + ' entries')
+  const files = normalizedFollowupRefs(raw.files, 'files')
+  if (text.trim().length === 0 && images.length === 0 && files.length === 0) {
+    throw new Error('a follow-up record must carry text or an attachment')
+  }
+  if (!isValidTimeZone(raw.timeZone)) throw new Error('timeZone must be an IANA zone name or UTC')
+  const createdAt = requireInstant(raw, 'createdAt')
+  const updatedAt = requireInstant(raw, 'updatedAt')
+  if (Date.parse(updatedAt) < Date.parse(createdAt)) {
+    throw new Error('updatedAt must not precede createdAt')
+  }
+  let attempts = 0
+  if (raw.attempts !== undefined && raw.attempts !== null) {
+    if (!Number.isInteger(raw.attempts) || raw.attempts < 0) {
+      throw new Error('attempts must be a non-negative integer')
+    }
+    attempts = raw.attempts
+  }
+  const optional = {}
+  if (raw.claimedAt !== undefined && raw.claimedAt !== null) optional.claimedAt = requireInstant(raw, 'claimedAt')
+  if (raw.newSessionId !== undefined && raw.newSessionId !== null) {
+    const newSessionId = followupTrimmedId(raw.newSessionId)
+    if (newSessionId === undefined) throw new Error('newSessionId must be a non-empty string')
+    optional.newSessionId = newSessionId
+  }
+  if (raw.promptAcceptedAt !== undefined && raw.promptAcceptedAt !== null) {
+    optional.promptAcceptedAt = requireInstant(raw, 'promptAcceptedAt')
+  }
+  if (raw.failureCode !== undefined && raw.failureCode !== null) {
+    const failureCode = followupTrimmedId(raw.failureCode)
+    if (failureCode === undefined) throw new Error('failureCode must be a non-empty string')
+    optional.failureCode = failureCode.slice(0, FOLLOWUP_MAX_FAILURE_CODE_CHARS)
+  }
+  if (raw.error !== undefined && raw.error !== null) {
+    if (typeof raw.error !== 'string') throw new Error('error must be a string')
+    if (raw.error.length > 0) optional.error = raw.error.slice(0, maxErrorChars)
+  }
+
+  const claimed = optional.claimedAt !== undefined
+  const accepted = optional.promptAcceptedAt !== undefined
+  if (status === 'waiting' || status === 'cancelled') {
+    if (attempts !== 0) throw new Error(status + ' records cannot have delivery attempts')
+    if (claimed || optional.newSessionId !== undefined || accepted
+      || optional.failureCode !== undefined || optional.error !== undefined) {
+      throw new Error(status + ' records cannot carry claim, delivery or failure fields')
+    }
+  } else if (status === 'firing') {
+    if (!claimed || attempts < 1) throw new Error('firing records need a claim and at least one attempt')
+    if (accepted || optional.failureCode !== undefined || optional.error !== undefined) {
+      throw new Error('firing records cannot carry acceptance or failure fields')
+    }
+  } else if (status === 'started') {
+    if (!claimed || attempts < 1 || optional.newSessionId === undefined || !accepted) {
+      throw new Error('started records need a claim, a new session id and prompt acceptance')
+    }
+    if (optional.failureCode !== undefined || optional.error !== undefined) {
+      throw new Error('started records cannot carry failure fields')
+    }
+  } else if (status === 'failed') {
+    if (optional.failureCode === undefined) throw new Error('failed records need a failureCode')
+    if (accepted) throw new Error('failed records cannot carry prompt acceptance')
+    if (!claimed && (attempts !== 0 || optional.newSessionId !== undefined)) {
+      throw new Error('a pre-claim failure cannot carry a claim, attempts or a new session id')
+    }
+    if (claimed && attempts < 1) throw new Error('a post-claim failure needs at least one attempt')
+  }
+
+  const record = {
+    id,
+    submissionDigest,
+    executionId,
+    proposedSessionId,
+    status,
+    sourceSessionId,
+    targetWorkspaceId,
+    text,
+    images,
+    files,
+    timeZone: raw.timeZone,
+    createdAt,
+    updatedAt,
+  }
+  if (optional.claimedAt !== undefined) record.claimedAt = optional.claimedAt
+  record.attempts = attempts
+  if (optional.newSessionId !== undefined) record.newSessionId = optional.newSessionId
+  if (optional.promptAcceptedAt !== undefined) record.promptAcceptedAt = optional.promptAcceptedAt
+  if (optional.failureCode !== undefined) record.failureCode = optional.failureCode
+  if (optional.error !== undefined) record.error = optional.error
+  return record
+}
+
+/**
+ * Non-throwing form of {@link parseFollowupRecord}.
+ * @param raw - untrusted stored record.
+ * @param options - `maxErrorChars`, the longest kept diagnostic.
+ * @returns `{ ok: true, value }` or `{ ok: false, code: 'invalid-record', message }`.
+ */
+function parseFollowupRecordSafe(raw, options) {
+  try {
+    return { ok: true, value: parseFollowupRecord(raw, options) }
+  } catch (error) {
+    return { ok: false, code: 'invalid-record', message: followupErrorText(error) }
+  }
+}
+
+/**
+ * Build the initial `waiting` record for an accepted submission.
+ *
+ * The Host converts the submission's inline images and staging file ids to
+ * durable attachment refs first and passes them as `images` and `files` in the
+ * same order. The digest is recomputed and must match the validated one, so a
+ * stale or hand-edited value cannot be stored under a different fingerprint.
+ * `createdAt` and `updatedAt` start equal; every later mutation advances
+ * `updatedAt` strictly.
+ * @param validated - the value returned by {@link validateFollowupCreate}.
+ * @param options - `executionId`, `proposedSessionId`, `nowMs`, plus resolved durable `images` and `files`.
+ * @returns the normalized initial record with status `waiting` and zero attempts.
+ */
+function mintFollowupRecord(validated, options) {
+  if (!isPlainObject(validated)) throw new Error('mintFollowupRecord needs a validated submission')
+  if (!isPlainObject(options)) {
+    throw new Error('mintFollowupRecord needs options: executionId, proposedSessionId and nowMs')
+  }
+  if (!Array.isArray(validated.images) || !Array.isArray(validated.fileIds)) {
+    throw new Error('validated submission must come from validateFollowupCreate')
+  }
+  const digest = followupDigest(validated)
+  if (validated.submissionDigest !== undefined && validated.submissionDigest !== digest) {
+    throw new Error('submissionDigest does not match the normalized submission')
+  }
+  if (!Number.isFinite(options.nowMs)) throw new Error('nowMs must be a finite epoch millisecond value')
+  const nowIso = new Date(Math.trunc(options.nowMs)).toISOString()
+  const images = options.images === undefined ? [] : options.images
+  if (!Array.isArray(images) || images.length !== validated.images.length) {
+    throw new Error('resolved images must match the validated images')
+  }
+  const files = options.files === undefined ? [] : options.files
+  if (!Array.isArray(files) || files.length !== validated.fileIds.length) {
+    throw new Error('resolved files must match the validated fileIds')
+  }
+  return parseFollowupRecord({
+    id: validated.id,
+    submissionDigest: digest,
+    executionId: options.executionId,
+    proposedSessionId: options.proposedSessionId,
+    status: 'waiting',
+    sourceSessionId: validated.sourceSessionId,
+    targetWorkspaceId: validated.targetWorkspaceId,
+    text: validated.text,
+    images,
+    files,
+    timeZone: validated.timeZone,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    attempts: 0,
+  })
+}
+
+/**
+ * Apply one pure guarded transition to a follow-up record.
+ *
+ * The caller's expected `status` and `updatedAt` must match the current
+ * record or the result is `conflict` with the current record attached. A
+ * transition that is illegal for the (matching) current status or lacks its
+ * required inputs is `illegal-transition`. Neither code ever changes durable
+ * state; the caller decides whether to retry or show the fresh row.
+ *
+ * - `claim`: `waiting → firing`, sets `claimedAt` and increments `attempts`.
+ *   Claiming an already `firing` record never succeeds.
+ * - `complete` / `accept` / `markPromptAccepted`: `firing → started`, requires
+ *   `newSessionId` (already on the record or passed in) and sets
+ *   `promptAcceptedAt` to `nowMs`.
+ * - `reconcileSession`: `firing → firing`, records the actual `newSessionId`
+ *   once; changing an already recorded id is refused.
+ * - `fail`: `waiting → failed` (pre-claim) or `firing → failed`, with a
+ *   non-empty `failureCode` and optional bounded `error` / actual
+ *   `newSessionId`. `recoveryAction` is validated (`retry` or `review`) when
+ *   supplied but is a route-level derivation, not a stored field.
+ * - `retry`: `failed → waiting` before any claim (clear failure fields, still
+ *   zero attempts) or `failed → firing` after a claim (same ids, one more
+ *   attempt). It never mints or changes `id`, `executionId`,
+ *   `proposedSessionId`, `submissionDigest` or `createdAt`.
+ * - `cancel`: `waiting → cancelled`; nothing about the source is touched.
+ * - `dismiss`: `failed` only; returns `{ ok: true, delete: true, value: null, id }`
+ *   so the Host can delete the list entry without touching any session.
+ *
+ * `updatedAt` strictly increases even when `nowMs` equals or precedes the
+ * previous instant. `nowMs` is required for every action except `dismiss`,
+ * which changes no record.
+ * @param record - current stored record.
+ * @param input - `action`, `expectedStatus`, `expectedUpdatedAt`, `nowMs` and action-specific fields.
+ * @returns `{ ok: true, value }` (or the dismiss marker), or `{ ok: false, code, message, current }`.
+ */
+function transitionFollowup(record, input) {
+  const reject = (code, message, current) => ({
+    ok: false,
+    code,
+    message,
+    ...(current === undefined ? {} : { current }),
+  })
+  if (!isPlainObject(input)) return reject('illegal-transition', 'transition options must be an object')
+  let current
+  try {
+    current = parseFollowupRecord(record)
+  } catch (error) {
+    return reject('illegal-transition', 'The current record is invalid: ' + followupErrorText(error))
+  }
+  const action = input.action
+  if (typeof action !== 'string' || !FOLLOWUP_ACTIONS.includes(action)) {
+    return reject('illegal-transition', 'Unknown follow-up transition: ' + String(action), current)
+  }
+  if (typeof input.expectedStatus !== 'string' || typeof input.expectedUpdatedAt !== 'string') {
+    return reject('illegal-transition', 'expectedStatus and expectedUpdatedAt are required to guard a transition.', current)
+  }
+  if (input.expectedStatus !== current.status) {
+    return reject('conflict', 'The follow-up is ' + current.status + ', not ' + input.expectedStatus + '.', current)
+  }
+  if (input.expectedUpdatedAt !== current.updatedAt) {
+    return reject('conflict', 'The follow-up changed since it was loaded.', current)
+  }
+  if (action === 'dismiss') {
+    if (current.status !== 'failed') return reject('illegal-transition', 'Only a failed follow-up can be dismissed.', current)
+    return { ok: true, value: null, delete: true, id: current.id }
+  }
+  if (!Number.isFinite(input.nowMs)) {
+    return reject('illegal-transition', 'nowMs must be a finite epoch millisecond value.', current)
+  }
+  const nowMs = Math.trunc(input.nowMs)
+  const nowIso = new Date(nowMs).toISOString()
+  const updatedAt = nextUpdatedAt(current.updatedAt, nowMs)
+  const fromStatus = (...statuses) => statuses.includes(current.status)
+  const change = (patch, drop = []) => {
+    const next = { ...current, ...patch, updatedAt }
+    for (const key of drop) delete next[key]
+    try {
+      return { ok: true, value: parseFollowupRecord(next) }
+    } catch (error) {
+      return reject('illegal-transition', 'The transition produced an invalid record: ' + followupErrorText(error), current)
+    }
+  }
+
+  switch (action) {
+    case 'claim': {
+      if (!fromStatus('waiting')) return reject('illegal-transition', 'Only a waiting follow-up can be claimed.', current)
+      return change({ status: 'firing', claimedAt: nowIso, attempts: current.attempts + 1 }, ['failureCode', 'error'])
+    }
+    case 'complete':
+    case 'accept':
+    case 'markPromptAccepted': {
+      if (!fromStatus('firing')) {
+        return reject('illegal-transition', 'Only a firing follow-up can record prompt acceptance.', current)
+      }
+      let newSessionId = current.newSessionId
+      if (input.newSessionId !== undefined && input.newSessionId !== null) {
+        const candidate = followupTrimmedId(input.newSessionId)
+        if (candidate === undefined) {
+          return reject('illegal-transition', 'newSessionId must be a non-empty string.', current)
+        }
+        if (newSessionId !== undefined && newSessionId !== candidate) {
+          return reject('illegal-transition', 'newSessionId cannot change once it is recorded.', current)
+        }
+        newSessionId = candidate
+      }
+      if (newSessionId === undefined) {
+        return reject('illegal-transition', 'A new session id is required before prompt acceptance.', current)
+      }
+      return change({ status: 'started', newSessionId, promptAcceptedAt: nowIso }, ['failureCode', 'error'])
+    }
+    case 'reconcileSession': {
+      if (!fromStatus('firing')) {
+        return reject('illegal-transition', 'A new session id can only be recorded while firing.', current)
+      }
+      const candidate = followupTrimmedId(input.newSessionId)
+      if (candidate === undefined) {
+        return reject('illegal-transition', 'newSessionId must be a non-empty string.', current)
+      }
+      if (current.newSessionId !== undefined && current.newSessionId !== candidate) {
+        return reject('illegal-transition', 'newSessionId cannot change once it is recorded.', current)
+      }
+      return change({ newSessionId: candidate })
+    }
+    case 'fail': {
+      if (!fromStatus('waiting', 'firing')) {
+        return reject('illegal-transition', 'Only a waiting or firing follow-up can fail.', current)
+      }
+      const failureCode = followupTrimmedId(input.failureCode)
+      if (failureCode === undefined) {
+        return reject('illegal-transition', 'failureCode must be a non-empty string.', current)
+      }
+      let error
+      if (input.error !== undefined && input.error !== null) {
+        if (typeof input.error !== 'string') {
+          return reject('illegal-transition', 'error must be a string.', current)
+        }
+        if (input.error.length > 0) {
+          const maxErrorChars = Number.isInteger(input.maxErrorChars) && input.maxErrorChars >= 0
+            ? input.maxErrorChars
+            : FOLLOWUP_MAX_ERROR_CHARS
+          error = input.error.slice(0, maxErrorChars)
+        }
+      }
+      if (input.recoveryAction !== undefined && input.recoveryAction !== null
+        && !FOLLOWUP_RECOVERY_ACTIONS.includes(input.recoveryAction)) {
+        return reject('illegal-transition', "recoveryAction must be 'retry' or 'review'.", current)
+      }
+      let newSessionId = current.newSessionId
+      if (input.newSessionId !== undefined && input.newSessionId !== null) {
+        if (current.status !== 'firing') {
+          return reject('illegal-transition', 'A pre-claim failure cannot carry a new session id.', current)
+        }
+        const candidate = followupTrimmedId(input.newSessionId)
+        if (candidate === undefined) {
+          return reject('illegal-transition', 'newSessionId must be a non-empty string.', current)
+        }
+        if (newSessionId !== undefined && newSessionId !== candidate) {
+          return reject('illegal-transition', 'newSessionId cannot change once it is recorded.', current)
+        }
+        newSessionId = candidate
+      }
+      const patch = {
+        status: 'failed',
+        failureCode: failureCode.slice(0, FOLLOWUP_MAX_FAILURE_CODE_CHARS),
+      }
+      if (error !== undefined) patch.error = error
+      if (newSessionId !== undefined) patch.newSessionId = newSessionId
+      return change(patch, error === undefined ? ['error'] : [])
+    }
+    case 'retry': {
+      if (!fromStatus('failed')) return reject('illegal-transition', 'Only a failed follow-up can be retried.', current)
+      const postClaim = current.claimedAt !== undefined || current.attempts > 0 || current.newSessionId !== undefined
+      if (!postClaim) {
+        return change({ status: 'waiting', attempts: 0 }, ['failureCode', 'error', 'newSessionId', 'promptAcceptedAt', 'claimedAt'])
+      }
+      return change({
+        status: 'firing',
+        claimedAt: current.claimedAt ?? nowIso,
+        attempts: current.attempts + 1,
+      }, ['failureCode', 'error', 'promptAcceptedAt'])
+    }
+    case 'cancel': {
+      if (!fromStatus('waiting')) return reject('illegal-transition', 'Only a waiting follow-up can be cancelled.', current)
+      return change({ status: 'cancelled' }, ['failureCode', 'error'])
+    }
+    default:
+      return reject('illegal-transition', 'Unknown follow-up transition: ' + String(action), current)
+  }
+}
+
+// --- source picker ---------------------------------------------------------
+
+/**
+ * Short label for a session id, used when a title is missing or ambiguous.
+ *
+ * Real Host session ids are `session-<uuid>`; the common `session-` prefix
+ * carries no distinguishing information, so it is removed before taking the
+ * first eight characters. Other ids simply keep their first eight characters.
+ * @param id - session identity.
+ * @returns the first eight characters, or an empty string.
+ */
+function followupShortId(id) {
+  if (typeof id !== 'string') return ''
+  return id.trim().replace(/^session-/i, '').slice(0, 8)
+}
+
+function followupSourceIdentity(summary) {
+  if (!isPlainObject(summary)) return undefined
+  return followupTrimmedId(summary.sessionId) ?? followupTrimmedId(summary.id)
+}
+
+function followupOriginKind(summary) {
+  const origin = summary.origin
+  if (typeof origin === 'string') return origin.trim().toLowerCase()
+  if (isPlainObject(origin)) {
+    if (typeof origin.kind === 'string') return origin.kind.trim().toLowerCase()
+    if (typeof origin.type === 'string') return origin.type.trim().toLowerCase()
+  }
+  return ''
+}
+
+/**
+ * Whether one session summary may be chosen as a follow-up source.
+ *
+ * Archived sessions and `subagent` / `side` origins are excluded; ordinary
+ * conversations, user-facing `rewind` replacements and legacy summaries with
+ * no `origin` are accepted. Blankness is not an eligibility rule: a blank root
+ * can be selected explicitly by ID, while the recent list omits blanks.
+ * @param summary - Session summary from the controller.
+ * @returns whether the summary is eligible.
+ */
+function followupSourceEligible(summary) {
+  if (!isPlainObject(summary)) return false
+  if (followupSourceIdentity(summary) === undefined) return false
+  if (summary.archived === true) return false
+  const kind = followupOriginKind(summary)
+  return kind !== 'subagent' && kind !== 'side'
+}
+
+/**
+ * Display title for one source summary.
+ * @param summary - Session summary.
+ * @returns `projections.values.title`, then a non-empty `title`, then the short id.
+ */
+function followupSourceTitle(summary) {
+  if (!isPlainObject(summary)) return ''
+  const projected = summary.projections?.values?.title
+  if (typeof projected === 'string' && projected.trim().length > 0) return projected.trim()
+  if (typeof summary.title === 'string' && summary.title.trim().length > 0) return summary.title.trim()
+  if (typeof summary.displayTitle === 'string' && summary.displayTitle.trim().length > 0) return summary.displayTitle.trim()
+  return followupShortId(followupSourceIdentity(summary))
+}
+
+/**
+ * Build one lightweight source row for the picker and for Host responses.
+ *
+ * @param summary - Session summary.
+ * @param workspace - the workspace that lists this session, when grouped.
+ * @returns the row, or `null` when the summary is not an eligible source.
+ */
+function followupSourceRow(summary, workspace) {
+  if (!followupSourceEligible(summary)) return null
+  const id = followupSourceIdentity(summary)
+  const row = {
+    id,
+    title: followupSourceTitle(summary),
+    shortId: followupShortId(id),
+  }
+  if (isPlainObject(workspace)) {
+    const workspaceId = followupTrimmedId(workspace.id)
+    const workspaceTitle = typeof workspace.title === 'string' ? workspace.title.trim() : ''
+    const workspacePath = typeof workspace.path === 'string' ? workspace.path.trim() : ''
+    if (workspaceId !== undefined) row.workspaceId = workspaceId
+    if (workspaceTitle.length > 0) row.workspaceTitle = workspaceTitle
+    if (workspacePath.length > 0) row.workspacePath = workspacePath
+  }
+  row.updatedAt = Number.isFinite(summary.updatedAt) ? summary.updatedAt : null
+  row.blank = summary.blank === true
+  return row
+}
+
+/**
+ * Pick the latest eligible, non-blank sources.
+ * @param rows - lightweight source rows.
+ * @param limit - how many rows to return; five by default.
+ * @returns newest first, ties broken by id, without mutating `rows`.
+ */
+function followupRecentSources(rows, limit = 5) {
+  const list = Array.isArray(rows) ? rows : []
+  const max = Number.isInteger(limit) && limit >= 0 ? limit : 5
+  const candidates = []
+  for (const row of list) {
+    if (!isPlainObject(row) || !followupSourceEligible(row) || row.blank === true) continue
+    const id = followupSourceIdentity(row)
+    if (id === undefined) continue
+    candidates.push({ row, id, updatedAt: Number.isFinite(row.updatedAt) ? row.updatedAt : Number.NEGATIVE_INFINITY })
+  }
+  candidates.sort((left, right) => {
+    if (left.updatedAt !== right.updatedAt) return left.updatedAt > right.updatedAt ? -1 : 1
+    return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
+  })
+  return candidates.slice(0, max).map(candidate => candidate.row)
+}
+
+/**
+ * Filter all eligible sources by a title, workspace or ID fragment.
+ *
+ * The query is trimmed and matched case-insensitively as a substring of the
+ * row's title, workspace title, workspace path, workspace id or session id.
+ * Blank rows are searched too; they remain selectable by ID.
+ * @param rows - lightweight source rows.
+ * @param query - text typed into the picker filter.
+ * @returns matching eligible rows in input order.
+ */
+function followupSearchSources(rows, query) {
+  const list = Array.isArray(rows) ? rows : []
+  const needle = typeof query === 'string' ? query.trim().toLowerCase() : ''
+  const matches = []
+  for (const row of list) {
+    if (!isPlainObject(row) || !followupSourceEligible(row)) continue
+    if (needle.length === 0) {
+      matches.push(row)
+      continue
+    }
+    const haystacks = [row.title, row.workspaceTitle, row.workspacePath, row.workspaceId, row.id, row.shortId]
+    if (haystacks.some(value => typeof value === 'string' && value.toLowerCase().includes(needle))) {
+      matches.push(row)
+    }
+  }
+  return matches
+}
+
+/**
+ * Whether a picker row needs its short id to be unambiguous.
+ * @param rows - all eligible source rows.
+ * @param row - the row being rendered.
+ * @returns true when the title is missing, is only the short-id fallback, or repeats another row's title.
+ */
+function followupTitleNeedsId(rows, row) {
+  if (!isPlainObject(row)) return false
+  const id = followupSourceIdentity(row)
+  if (id === undefined) return false
+  const title = typeof row.title === 'string' ? row.title.trim() : ''
+  if (title.length === 0 || title.toLowerCase() === followupShortId(id).toLowerCase()) return true
+  if (!Array.isArray(rows)) return false
+  const normalized = title.toLowerCase()
+  for (const other of rows) {
+    if (!isPlainObject(other) || !followupSourceEligible(other)) continue
+    const otherId = followupSourceIdentity(other)
+    if (otherId === id) continue
+    const otherTitle = typeof other.title === 'string' ? other.title.trim() : ''
+    if (otherTitle.length > 0 && otherTitle.toLowerCase() === normalized) return true
+  }
+  return false
+}
+
+/**
+ * Label one workspace for a picker or dialog, distinguishing namesakes by path.
+ * @param workspace - workspace record with id, title and path.
+ * @param workspaces - all workspaces, used only to detect duplicate titles.
+ * @returns the title, or `title · path` when another workspace shares the title.
+ */
+function followupWorkspaceLabel(workspace, workspaces) {
+  if (!isPlainObject(workspace)) return ''
+  const title = typeof workspace.title === 'string' ? workspace.title.trim() : ''
+  const path = typeof workspace.path === 'string' ? workspace.path.trim() : ''
+  const id = followupTrimmedId(workspace.id) ?? ''
+  const base = title || path || followupShortId(id) || id
+  if (title.length > 0 && Array.isArray(workspaces)) {
+    const namesakes = workspaces.some((other) => {
+      if (!isPlainObject(other)) return false
+      const otherId = followupTrimmedId(other.id) ?? ''
+      const otherTitle = typeof other.title === 'string' ? other.title.trim() : ''
+      return otherId !== '' && otherId !== id && otherTitle.toLowerCase() === title.toLowerCase()
+    })
+    if (namesakes && path.length > 0) return title + ' · ' + path
+  }
+  return base
+}
+
+// --- display and retention --------------------------------------------------
+
+/**
+ * Whether a status still counts as pending work on the Scheduled page.
+ * @param status - follow-up status (or a record carrying one).
+ * @returns true for `waiting` and `firing` only.
+ */
+function isFollowupPending(status) {
+  const value = isPlainObject(status) ? status.status : status
+  return value === 'waiting' || value === 'firing'
+}
+
+function followupSettledMs(record) {
+  if (!isPlainObject(record)) return Number.NaN
+  if (record.status !== 'started' && record.status !== 'cancelled') return Number.NaN
+  const stamp = record.status === 'started'
+    ? record.promptAcceptedAt ?? record.updatedAt
+    : record.updatedAt
+  return typeof stamp === 'string' ? Date.parse(stamp) : Number.NaN
+}
+
+/**
+ * Whether a settled follow-up belongs in the recent-history group at `nowMs`.
+ * Only `started` and `cancelled` qualify, for 24 hours after acceptance or
+ * cancellation. Failed entries stay visible until resolved or dismissed.
+ * @param record - stored follow-up record.
+ * @param nowMs - reading clock.
+ * @returns whether the record is recent history.
+ */
+function isFollowupHistoryEligible(record, nowMs) {
+  if (!Number.isFinite(nowMs)) return false
+  const settledMs = followupSettledMs(record)
+  if (!Number.isFinite(settledMs)) return false
+  return nowMs - settledMs <= FOLLOWUP_HISTORY_MS
+}
+
+/**
+ * Whether one settled follow-up may still be cleared or pruned by age.
+ * Only `started` and `cancelled` records within seven days qualify.
+ * @param record - stored follow-up record.
+ * @param nowMs - reading clock.
+ * @returns whether the record is within retention.
+ */
+function isFollowupClearable(record, nowMs) {
+  if (!Number.isFinite(nowMs)) return false
+  const settledMs = followupSettledMs(record)
+  if (!Number.isFinite(settledMs)) return false
+  return nowMs - settledMs <= FOLLOWUP_RETENTION_MS
+}
+
+/**
+ * IDs of settled follow-ups that Clear history may remove.
+ * @param records - stored follow-up records.
+ * @param nowMs - reading clock.
+ * @returns `started` and `cancelled` record ids within seven days, in store order.
+ */
+function followupClearable(records, nowMs) {
+  const ids = []
+  if (!Array.isArray(records)) return ids
+  for (const record of records) {
+    if (!isPlainObject(record) || typeof record.id !== 'string' || record.id.length === 0) continue
+    if (isFollowupClearable(record, nowMs)) ids.push(record.id)
+  }
+  return ids
+}
+
+/**
+ * IDs of settled follow-ups old enough to prune.
+ * @param records - stored follow-up records.
+ * @param nowMs - reading clock.
+ * @returns `started` and `cancelled` record ids older than seven days, in store order.
+ */
+function followupPruneTargets(records, nowMs) {
+  const ids = []
+  if (!Array.isArray(records) || !Number.isFinite(nowMs)) return ids
+  for (const record of records) {
+    if (!isPlainObject(record) || typeof record.id !== 'string' || record.id.length === 0) continue
+    const settledMs = followupSettledMs(record)
+    if (!Number.isFinite(settledMs)) continue
+    if (nowMs - settledMs > FOLLOWUP_RETENTION_MS) ids.push(record.id)
+  }
+  return ids
+}
+
+/**
+ * Count a follow-up's attachments for its two-line preview.
+ * @param record - stored follow-up record (or any `{ images, files }` shape).
+ * @returns counts and a label kind: `none`, `images`, `files` or `mixed`.
+ */
+function followupAttachmentSummary(record) {
+  const value = isPlainObject(record) ? record : {}
+  const imageCount = Array.isArray(value.images) ? value.images.length : 0
+  const fileCount = Array.isArray(value.files) ? value.files.length : 0
+  const count = imageCount + fileCount
+  const labelKind = count === 0 ? 'none' : imageCount === 0 ? 'files' : fileCount === 0 ? 'images' : 'mixed'
+  return { count, imageCount, fileCount, labelKind }
+}
+
+return { NS, DOMAIN_NAME, MIN_LEAD_MS, MAX_TEXT_CHARS, MAX_IMAGES, MAX_PENDING, MAX_TITLE_CHARS, MAX_TIMER_DELAY_MS, LATE_THRESHOLD_MS, RETENTION_MS, DOMAIN_VERSION, COMPATIBLE_VERSIONS, RECORD_STATUSES, MAX_ERROR_CHARS, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGE_BYTES, SENT_WINDOW_MS, CONFLICT_WINDOW_MS, REPEAT_FREQUENCIES, CONTINUE_PROMPT, AUTO_CONTINUE_CHOICES, AUTO_CONTINUE_MAX_CAP, AUTO_CONTINUE_FAILURE_CODES, AUTO_CONTINUE_DELAYS_MS, AUTO_CONTINUE_STATES, pad2, toMeridiem, to24Hour, formatClock, parseLocalDate, isValidTimeZone, localParts, zoneOffsetMs, wallClockToInstant, buildRrule, skipsShortMonths, summariseTitle, validateCreateRequest, migrateRecord, parseRecord, nextUpdatedAt, resolveSessionId, validateTarget, estimateBase64Bytes, checkMessageContent, validateMessageContent, validateMerged, validateUpdateRequest, isAutoContinueFailure, autoContinueRetryDelayMs, autoContinueUnresolved, earliestAutoContinue, earliestPending, timerDelay, isLate, pruneTargets, historyTargets, pendingSummary, dayLabel, sortPendingRecords, sameConversationConflict, groupRecords, countPending, describeDue, describeZone, DEEPSEEK_PEAK_UTC_MINUTES, isDeepSeekPeak, isDeepSeekModel, describePeakWindows, deepSeekPeakNotice, FOLLOWUP_DOMAIN_NAME, FOLLOWUP_DOMAIN_VERSION, FOLLOWUP_TABLE, FOLLOWUP_STATUSES, FOLLOWUP_STABILITY_WINDOW_MS, FOLLOWUP_MAX_PENDING, FOLLOWUP_HISTORY_MS, FOLLOWUP_RETENTION_MS, FOLLOWUP_MAX_ERROR_CHARS, FOLLOWUP_REQUEST_PREFIX, FOLLOWUP_MAX_FAILURE_CODE_CHARS, FOLLOWUP_ACTIONS, followupDigest, followupProposedSessionId, followupRequestId, validateFollowupCreate, parseFollowupRecord, parseFollowupRecordSafe, mintFollowupRecord, transitionFollowup, followupShortId, followupSourceEligible, followupSourceTitle, followupSourceRow, followupRecentSources, followupSearchSources, followupTitleNeedsId, followupWorkspaceLabel, isFollowupPending, isFollowupHistoryEligible, isFollowupClearable, followupClearable, followupPruneTargets, followupAttachmentSummary }
 })()
 
 const EN = {
@@ -1607,8 +2583,8 @@ const EN = {
   "panel.scopeAll": "All",
   "panel.scopeWorkspace": "This workspace",
   "panel.clearHistory": "Clear history",
-  "panel.clearHistoryTitle": "Clear finished messages?",
-  "panel.clearHistoryBody": "Finished entries — accepted or cancelled — leave this list only. Your conversations, messages still waiting, failed messages and repeat tasks stay exactly as they are.",
+  "panel.clearHistoryTitle": "Clear finished history?",
+  "panel.clearHistoryBody": "Finished entries — accepted or cancelled messages and finished follow-ups — leave this list only. Your conversations, messages still waiting or failed, waiting follow-ups and repeat tasks stay exactly as they are.",
   "panel.clearHistoryYes": "Clear",
   "panel.clearHistoryKeep": "Keep",
   "panel.clearHistoryUnavailable": "Clear history needs the updated Host half. Quit DSH completely and reopen it, then try again.",
@@ -1657,7 +2633,142 @@ const EN = {
   "editor.errInvalidFiles": "One of the files could not be accepted. Attach it again.",
   "editor.errInvalidAttachmentIds": "One of the attachments could not be removed.",
   "editor.errImageTooLarge": "That image is too large. Try a smaller one.",
-  "editor.errImagesTooLarge": "These images are too large together. Remove one."
+  "editor.errImagesTooLarge": "These images are too large together. Remove one.",
+  "panel.followupOne": "1 follow-up",
+  "panel.followupMany": "{count} follow-ups",
+  "followups.queueNew": "+ Queue new session",
+  "followups.dialogTitle": "Queue new session",
+  "followups.sourceLabel": "After this session finishes",
+  "followups.change": "Change",
+  "followups.chooseSession": "Choose a session",
+  "followups.checkingCurrent": "Checking the current session…",
+  "followups.pickerLabel": "Choose a session to wait for",
+  "followups.tabLatest": "Latest sessions",
+  "followups.tabId": "Session ID",
+  "followups.filterLabel": "Filter sessions",
+  "followups.filterPlaceholder": "Find by title or workspace…",
+  "followups.sessionsLoading": "Loading…",
+  "followups.sessionsError": "Couldn’t load sessions",
+  "followups.retryLoad": "Retry",
+  "followups.noSessions": "No conversations yet",
+  "followups.noMatches": "No matches",
+  "followups.blankSession": "Blank session",
+  "followups.idLabel": "Session ID",
+  "followups.idPlaceholder": "Paste a session ID",
+  "followups.idLoading": "Looking up that session…",
+  "followups.idUse": "Use this session",
+  "followups.idEmptyHint": "Paste the full session ID.",
+  "followups.sourceError.unknownSession": "No session has that ID.",
+  "followups.sourceError.archivedSession": "That session is archived and can’t start a follow-up.",
+  "followups.sourceError.unsupportedSession": "That kind of session can’t start a follow-up.",
+  "followups.sourceError.invalidSession": "Enter a valid session ID.",
+  "followups.sourceError.generic": "Couldn’t check that session ID. Try again.",
+  "followups.needSource": "Choose a session to wait for.",
+  "followups.needSelection": "Select a session, or press Escape to keep the current one.",
+  "followups.messageLabel": "Message for the new session",
+  "followups.messagePlaceholder": "Write the message for the new session",
+  "followups.attach": "Attach",
+  "followups.historyNotCopied": "The previous chat won’t be copied.",
+  "followups.uploadsPending": "Wait for uploads to finish, or remove them before queuing.",
+  "followups.attachmentsExpired": "One or more attachments expired. Remove them and attach them again.",
+  "followups.attachmentExpiredChip": "Expired — remove and attach again",
+  "followups.contentEmpty": "Write a message or attach a file.",
+  "followups.destLabel": "New session in",
+  "followups.destPlaceholder": "Choose workspace",
+  "followups.destChoose": "Choose a workspace for the new session.",
+  "followups.destMissing": "That workspace is no longer available. Choose another.",
+  "followups.timing.alreadyAnswered": "Already answered. The new session may start in a few seconds.",
+  "followups.timing.empty": "Waiting for this session’s first answer.",
+  "followups.timing.stopped": "Waiting for a successful reply.",
+  "followups.timing.unknown": "If this session has finished, the new one can start right away.",
+  "followups.submit": "Queue new session",
+  "followups.queuing": "Queuing…",
+  "followups.discardTitle": "Discard this draft?",
+  "followups.discardBody": "Your message and attachments won’t be queued.",
+  "followups.discardYes": "Discard",
+  "followups.discardNo": "Keep editing",
+  "followups.error.empty": "Type a message or attach something first.",
+  "followups.error.generic": "That didn’t work. Your draft is still here — try again.",
+  "followups.error.invalidId": "That draft couldn’t be identified. Close and reopen the dialog.",
+  "followups.error.invalidTimeZone": "This device’s time zone wasn’t accepted.",
+  "followups.error.unknownSession": "That source session is no longer available. Choose another.",
+  "followups.error.archivedSession": "That source session is archived. Choose another.",
+  "followups.error.unsupportedSession": "That session can’t start a follow-up. Choose another.",
+  "followups.error.unknownWorkspace": "That destination workspace is no longer available. Choose another.",
+  "followups.error.unknownFile": "One of the files is no longer available. Remove it and attach it again.",
+  "followups.error.tooManyImages": "A message can carry at most 10 images.",
+  "followups.error.invalidImages": "One of the images couldn’t be stored. Remove it and try again.",
+  "followups.error.textTooLong": "That message is too long. Shorten it and try again.",
+  "followups.error.tooManyPending": "Too many follow-ups are already waiting. Wait for one to finish or cancel one.",
+  "followups.error.conflict": "This draft changed in another tab. Review it and try again.",
+  "followups.error.notWaiting": "That follow-up is no longer waiting.",
+  "followups.error.notFailed": "That follow-up isn’t in a failed state.",
+  "followups.error.unavailable": "Follow-up sessions aren’t available in the running Host yet. Quit DSH completely, reopen it and try again.",
+  "followups.failure.generic": "The follow-up couldn’t be delivered.",
+  "followups.failure.sourceArchived": "The source session was archived before delivery.",
+  "followups.failure.sourceMissing": "The source session no longer exists.",
+  "followups.failure.sourceUnsupported": "The source session can’t start a follow-up.",
+  "followups.failure.sourceChanged": "The source session changed before delivery.",
+  "followups.failure.workspaceMissing": "The destination workspace no longer exists.",
+  "followups.failure.createFailed": "The new session couldn’t be created.",
+  "followups.failure.promptFailed": "The message wasn’t accepted by the new session.",
+  "followups.failure.promptTimeout": "The message could not be confirmed as accepted.",
+  "followups.failure.ambiguous": "Delivery is uncertain. Review the session before trying again.",
+  "followups.failure.attachmentsUnavailable": "The attachments are no longer available.",
+  "followups.status.needsApproval": "Waiting for your approval",
+  "followups.status.needsAnswer": "Waiting for an answer from you",
+  "followups.status.waitingAnswer": "Waiting for an answer",
+  "followups.status.waitingSubagents": "Waiting for subagents",
+  "followups.status.waitingQueued": "Waiting for queued messages",
+  "followups.status.waitingGoal": "Waiting for the next goal round",
+  "followups.status.stoppedWithoutAnswer": "The session stopped without a final answer. Waiting for a successful reply.",
+  "followups.status.checking": "Checking that work has finished…",
+  "followups.status.unverified": "Can’t verify the session yet. We’ll check again.",
+  "followups.status.waitingUnknown": "Waiting for this session to finish",
+  "followups.status.firing": "Starting the new session…",
+  "followups.status.started": "New session · Message accepted",
+  "followups.status.cancelled": "Cancelled",
+  "followups.status.unknown": "Status unavailable",
+  "followups.section": "Follow-up sessions",
+  "followups.recentTitle": "Recent follow-ups",
+  "followups.readyNotice": "New session ready",
+  "followups.afterPrefix": "After “",
+  "followups.afterSuffix": "” → ",
+  "followups.unknownSource": "Untitled session",
+  "followups.unknownWorkspace": "Unknown workspace",
+  "followups.ungrouped": "No workspace",
+  "followups.openSource": "Open source",
+  "followups.openSourceAria": "Open source session: {title}",
+  "followups.openSourceCopyAria": "Copy source session ID: {title}",
+  "followups.cancel": "Cancel",
+  "followups.keepWaiting": "Keep waiting",
+  "followups.cancelFollowup": "Cancel follow-up",
+  "followups.cancelConfirm": "Cancel this follow-up?",
+  "followups.retry": "Retry",
+  "followups.review": "Review",
+  "followups.dismiss": "Dismiss",
+  "followups.open": "Open",
+  "followups.openLatest": "Open latest",
+  "followups.copySessionId": "Copy session ID",
+  "followups.copied": "Session ID copied.",
+  "followups.copyFailed": "Couldn’t copy the session ID. Select it and copy manually.",
+  "followups.noSessionToOpen": "No session is available to open.",
+  "followups.noticeQueued": "Follow-up queued.",
+  "followups.noticeQueuedArmed": "Stay here to open it automatically.",
+  "followups.noticeQueuedHidden": "Queued in {workspace}",
+  "followups.viewAll": "View all",
+  "followups.noticeCancelled": "Follow-up cancelled.",
+  "followups.noticeChanged": "That follow-up already changed. Showing its current state.",
+  "followups.noticeDismissed": "Failed follow-up dismissed.",
+  "followups.noticeRetried": "Follow-up queued to retry.",
+  "followups.clearedOne": "Cleared 1 finished follow-up",
+  "followups.clearedMany": "Cleared {count} finished follow-ups",
+  "followups.clearedNone": "Nothing clearable was left.",
+  "followups.clearedFailed": "{count} follow-ups couldn’t be cleared.",
+  "followups.time.justNow": "just now",
+  "followups.time.minutesAgo": "{count} min ago",
+  "followups.time.hoursAgo": "{count} h ago",
+  "followups.time.daysAgo": "{count} d ago"
 }
 
 const ZH = {
@@ -1806,8 +2917,8 @@ const ZH = {
   "panel.scopeAll": "全部",
   "panel.scopeWorkspace": "当前工作区",
   "panel.clearHistory": "清除历史",
-  "panel.clearHistoryTitle": "清除已完成的记录？",
-  "panel.clearHistoryBody": "只会把已完成（已受理或已取消）的记录从这个列表里移除；会话本身、还在等待的消息、失败的消息和重复任务都不受影响。",
+  "panel.clearHistoryTitle": "清除已完成的历史？",
+  "panel.clearHistoryBody": "只会把已完成（已受理或已取消）的消息和已结束的后续会话记录从列表里移除；会话本身、仍在等待或失败的消息、等待中的后续会话和重复任务都不受影响。",
   "panel.clearHistoryYes": "清除",
   "panel.clearHistoryKeep": "保留",
   "panel.clearHistoryUnavailable": "清除历史需要新版的 Host 部分。请完全退出 DSH 再重新打开，然后重试。",
@@ -1856,7 +2967,142 @@ const ZH = {
   "editor.errInvalidFiles": "其中一个文件无法被接受，请重新添加。",
   "editor.errInvalidAttachmentIds": "其中一个附件无法移除。",
   "editor.errImageTooLarge": "这张图片太大，请换一张小一点的。",
-  "editor.errImagesTooLarge": "这些图片合起来太大，请移除一张。"
+  "editor.errImagesTooLarge": "这些图片合起来太大，请移除一张。",
+  "panel.followupOne": "1 条后续会话",
+  "panel.followupMany": "{count} 条后续会话",
+  "followups.queueNew": "+ 预约新会话",
+  "followups.dialogTitle": "预约新会话",
+  "followups.sourceLabel": "在此会话结束后",
+  "followups.change": "更换",
+  "followups.chooseSession": "选择会话",
+  "followups.checkingCurrent": "正在核对当前会话…",
+  "followups.pickerLabel": "选择要等待的会话",
+  "followups.tabLatest": "最近会话",
+  "followups.tabId": "会话 ID",
+  "followups.filterLabel": "筛选会话",
+  "followups.filterPlaceholder": "按标题或工作区查找…",
+  "followups.sessionsLoading": "加载中…",
+  "followups.sessionsError": "无法加载会话",
+  "followups.retryLoad": "重试",
+  "followups.noSessions": "还没有会话",
+  "followups.noMatches": "没有匹配的会话",
+  "followups.blankSession": "空白会话",
+  "followups.idLabel": "会话 ID",
+  "followups.idPlaceholder": "粘贴会话 ID",
+  "followups.idLoading": "正在查找该会话…",
+  "followups.idUse": "使用此会话",
+  "followups.idEmptyHint": "请粘贴完整的会话 ID。",
+  "followups.sourceError.unknownSession": "找不到这个 ID 对应的会话。",
+  "followups.sourceError.archivedSession": "该会话已归档，不能作为后续会话的来源。",
+  "followups.sourceError.unsupportedSession": "这类会话不能启动后续会话。",
+  "followups.sourceError.invalidSession": "请输入有效的会话 ID。",
+  "followups.sourceError.generic": "无法核对该会话 ID，请重试。",
+  "followups.needSource": "请选择要等待的会话。",
+  "followups.needSelection": "请选择一个会话，或按 Esc 保留当前会话。",
+  "followups.messageLabel": "给新会话的消息",
+  "followups.messagePlaceholder": "写给新会话的消息",
+  "followups.attach": "添加附件",
+  "followups.historyNotCopied": "之前的聊天记录不会被复制。",
+  "followups.uploadsPending": "请等待上传完成，或移除附件后再排队。",
+  "followups.attachmentsExpired": "有附件已过期，请移除后重新添加。",
+  "followups.attachmentExpiredChip": "已过期——请移除后重新添加",
+  "followups.contentEmpty": "请输入消息或添加附件。",
+  "followups.destLabel": "新会话所在工作区",
+  "followups.destPlaceholder": "选择工作区",
+  "followups.destChoose": "请为新会话选择工作区。",
+  "followups.destMissing": "该工作区已不可用，请选择其他工作区。",
+  "followups.timing.alreadyAnswered": "已经回答过了。新会话可能会在几秒内启动。",
+  "followups.timing.empty": "正在等待此会话的首次回答。",
+  "followups.timing.stopped": "正在等待一次成功的回复。",
+  "followups.timing.unknown": "如果此会话已经结束，新会话可以立即启动。",
+  "followups.submit": "预约新会话",
+  "followups.queuing": "正在排队…",
+  "followups.discardTitle": "放弃这份草稿？",
+  "followups.discardBody": "消息和附件都不会被排队。",
+  "followups.discardYes": "放弃",
+  "followups.discardNo": "继续编辑",
+  "followups.error.empty": "请先输入内容或添加附件。",
+  "followups.error.generic": "没有成功。草稿还在，请重试。",
+  "followups.error.invalidId": "无法识别这份草稿，请关闭后重新打开对话框。",
+  "followups.error.invalidTimeZone": "无法接受此设备的时区。",
+  "followups.error.unknownSession": "源会话已不可用，请重新选择。",
+  "followups.error.archivedSession": "源会话已归档，请重新选择。",
+  "followups.error.unsupportedSession": "该会话不能启动后续会话，请重新选择。",
+  "followups.error.unknownWorkspace": "目标工作区已不可用，请重新选择。",
+  "followups.error.unknownFile": "其中一个文件已不可用，请移除后重新添加。",
+  "followups.error.tooManyImages": "每条消息最多 10 张图片。",
+  "followups.error.invalidImages": "其中一张图片无法保存，请移除后重试。",
+  "followups.error.textTooLong": "消息太长了，请缩短后重试。",
+  "followups.error.tooManyPending": "等待中的后续会话太多了，请等待完成或取消一个。",
+  "followups.error.conflict": "这份草稿在另一个标签页中发生了变化，请检查后重试。",
+  "followups.error.notWaiting": "这条后续会话已不在等待中。",
+  "followups.error.notFailed": "这条后续会话不在失败状态。",
+  "followups.error.unavailable": "当前运行的 Host 尚不支持后续会话。请完全退出 DSH 后重新打开，再试一次。",
+  "followups.failure.generic": "后续会话未能投递。",
+  "followups.failure.sourceArchived": "源会话在投递前已归档。",
+  "followups.failure.sourceMissing": "源会话已不存在。",
+  "followups.failure.sourceUnsupported": "源会话不能启动后续会话。",
+  "followups.failure.sourceChanged": "源会话在投递前发生了变化。",
+  "followups.failure.workspaceMissing": "目标工作区已不存在。",
+  "followups.failure.createFailed": "无法创建新会话。",
+  "followups.failure.promptFailed": "新会话没有接受这条消息。",
+  "followups.failure.promptTimeout": "无法确认这条消息已被接受。",
+  "followups.failure.ambiguous": "投递结果不确定。请先查看会话，再决定是否重试。",
+  "followups.failure.attachmentsUnavailable": "附件已不可用。",
+  "followups.status.needsApproval": "等待你的批准",
+  "followups.status.needsAnswer": "等待你的回答",
+  "followups.status.waitingAnswer": "正在等待回答",
+  "followups.status.waitingSubagents": "正在等待子代理",
+  "followups.status.waitingQueued": "正在等待排队的消息",
+  "followups.status.waitingGoal": "正在等待下一轮目标",
+  "followups.status.stoppedWithoutAnswer": "会话已停止，但没有最终回答。正在等待一次成功的回复。",
+  "followups.status.checking": "正在检查工作是否结束…",
+  "followups.status.unverified": "暂时无法核对该会话，我们会再次检查。",
+  "followups.status.waitingUnknown": "正在等待此会话结束",
+  "followups.status.firing": "正在启动新会话…",
+  "followups.status.started": "新会话 · 消息已受理",
+  "followups.status.cancelled": "已取消",
+  "followups.status.unknown": "状态未知",
+  "followups.section": "后续会话",
+  "followups.recentTitle": "最近的后续会话",
+  "followups.readyNotice": "新会话已就绪",
+  "followups.afterPrefix": "在“",
+  "followups.afterSuffix": "”结束后 → ",
+  "followups.unknownSource": "未命名会话",
+  "followups.unknownWorkspace": "未知工作区",
+  "followups.ungrouped": "未分组",
+  "followups.openSource": "打开源会话",
+  "followups.openSourceAria": "打开源会话：{title}",
+  "followups.openSourceCopyAria": "复制源会话 ID：{title}",
+  "followups.cancel": "取消",
+  "followups.keepWaiting": "继续等待",
+  "followups.cancelFollowup": "取消后续会话",
+  "followups.cancelConfirm": "取消这条后续会话？",
+  "followups.retry": "重试",
+  "followups.review": "查看",
+  "followups.dismiss": "忽略",
+  "followups.open": "打开",
+  "followups.openLatest": "打开最新",
+  "followups.copySessionId": "复制会话 ID",
+  "followups.copied": "已复制会话 ID。",
+  "followups.copyFailed": "无法复制会话 ID，请手动选择并复制。",
+  "followups.noSessionToOpen": "没有可打开的会话。",
+  "followups.noticeQueued": "后续会话已排队。",
+  "followups.noticeQueuedArmed": "留在这里，新会话就绪后会自动打开。",
+  "followups.noticeQueuedHidden": "已排入 {workspace}",
+  "followups.viewAll": "查看全部",
+  "followups.noticeCancelled": "已取消后续会话。",
+  "followups.noticeChanged": "这条后续会话的状态已经变化，已显示当前状态。",
+  "followups.noticeDismissed": "已忽略失败的后续会话。",
+  "followups.noticeRetried": "已重新排队重试后续会话。",
+  "followups.clearedOne": "已清除 1 条完成后续会话",
+  "followups.clearedMany": "已清除 {count} 条完成后续会话",
+  "followups.clearedNone": "没有可清除的记录。",
+  "followups.clearedFailed": "有 {count} 条后续会话未能清除。",
+  "followups.time.justNow": "刚刚",
+  "followups.time.minutesAgo": "{count} 分钟前",
+  "followups.time.hoursAgo": "{count} 小时前",
+  "followups.time.daysAgo": "{count} 天前"
 }
 
 /**
@@ -1941,6 +3187,120 @@ function createClientPlugin(require) {
     internal: 'error.generic',
   }
 
+  /** Machine error codes specific to follow-up sessions, mapped to localized copy. */
+  const FOLLOWUP_ERROR_KEYS = {
+    'invalid-request': 'followups.error.generic',
+    empty: 'followups.error.empty',
+    'invalid-id': 'followups.error.invalidId',
+    'invalid-time-zone': 'followups.error.invalidTimeZone',
+    'unknown-session': 'followups.error.unknownSession',
+    'invalid-session': 'followups.error.unknownSession',
+    'unknown-workspace': 'followups.error.unknownWorkspace',
+    'archived-session': 'followups.error.archivedSession',
+    'unsupported-session': 'followups.error.unsupportedSession',
+    'unknown-file': 'followups.error.unknownFile',
+    'unknown-receipt': 'followups.error.unknownFile',
+    'too-many-images': 'followups.error.tooManyImages',
+    'invalid-images': 'followups.error.invalidImages',
+    'text-too-long': 'followups.error.textTooLong',
+    'too-many-pending': 'followups.error.tooManyPending',
+    conflict: 'followups.error.conflict',
+    'not-waiting': 'followups.error.notWaiting',
+    'not-failed': 'followups.error.notFailed',
+    'followups-unavailable': 'followups.error.unavailable',
+    internal: 'followups.error.generic',
+  }
+
+  /**
+   * Stable Host failure codes that get a specific localized sentence. Anything
+   * else falls back to the bounded, user-safe `error` text the Host stored.
+   */
+  const FOLLOWUP_FAILURE_KEYS = {
+    'source-archived': 'followups.failure.sourceArchived',
+    'archived-source': 'followups.failure.sourceArchived',
+    'archived-session': 'followups.failure.sourceArchived',
+    'source-missing': 'followups.failure.sourceMissing',
+    'source-deleted': 'followups.failure.sourceMissing',
+    'source-unavailable': 'followups.failure.sourceMissing',
+    'unknown-session': 'followups.failure.sourceMissing',
+    'source-unsupported': 'followups.failure.sourceUnsupported',
+    'unsupported-session': 'followups.failure.sourceUnsupported',
+    'source-changed': 'followups.failure.sourceChanged',
+    'workspace-missing': 'followups.failure.workspaceMissing',
+    'unknown-workspace': 'followups.failure.workspaceMissing',
+    'destination-missing': 'followups.failure.workspaceMissing',
+    'destination-archived': 'followups.failure.promptFailed',
+    'destination-unverified': 'followups.failure.ambiguous',
+    'ownership-ambiguous': 'followups.failure.ambiguous',
+    'prompt-unconfirmed': 'followups.failure.ambiguous',
+    'create-failed': 'followups.failure.createFailed',
+    'create-session-failed': 'followups.failure.createFailed',
+    'session-create-failed': 'followups.failure.createFailed',
+    'prompt-failed': 'followups.failure.promptFailed',
+    'prompt-rejected': 'followups.failure.promptFailed',
+    'delivery-failed': 'followups.failure.promptFailed',
+    'prompt-timeout': 'followups.failure.promptTimeout',
+    'delivery-timeout': 'followups.failure.promptTimeout',
+    timeout: 'followups.failure.promptTimeout',
+    'timed-out': 'followups.failure.promptTimeout',
+    ambiguous: 'followups.failure.ambiguous',
+    'ambiguous-ownership': 'followups.failure.ambiguous',
+    'ownership-unclear': 'followups.failure.ambiguous',
+    'delivery-uncertain': 'followups.failure.ambiguous',
+    'acceptance-unclear': 'followups.failure.ambiguous',
+    'needs-review': 'followups.failure.ambiguous',
+    'attachments-unavailable': 'followups.failure.attachmentsUnavailable',
+    'unknown-file': 'followups.failure.attachmentsUnavailable',
+    'staged-files-expired': 'followups.failure.attachmentsUnavailable',
+    internal: 'followups.failure.generic',
+  }
+
+  /** Contextual timing copy for a source lookup result. */
+  const FOLLOWUP_TIMING_KEYS = {
+    'already-answered': 'followups.timing.alreadyAnswered',
+    empty: 'followups.timing.empty',
+    stopped: 'followups.timing.stopped',
+    busy: 'followups.timing.unknown',
+    unknown: 'followups.timing.unknown',
+  }
+
+  /** Waiting reasons, most actionable (requests for input) first. */
+  const FOLLOWUP_WAITING_PRIORITY = [
+    'needs-approval',
+    'needs-answer',
+    'waiting-answer',
+    'waiting-subagents',
+    'waiting-queued',
+    'waiting-goal',
+    'stopped-without-answer',
+    'checking',
+    'unverified',
+    'unknown',
+  ]
+
+  const FOLLOWUP_WAITING_KEYS = {
+    'needs-approval': 'followups.status.needsApproval',
+    'needs-answer': 'followups.status.needsAnswer',
+    'waiting-answer': 'followups.status.waitingAnswer',
+    'waiting-subagents': 'followups.status.waitingSubagents',
+    'waiting-queued': 'followups.status.waitingQueued',
+    'waiting-goal': 'followups.status.waitingGoal',
+    'stopped-without-answer': 'followups.status.stoppedWithoutAnswer',
+    checking: 'followups.status.checking',
+    unverified: 'followups.status.unverified',
+    unknown: 'followups.status.waitingUnknown',
+  }
+
+  const FOLLOWUP_SOURCE_ERROR_KEYS = {
+    'unknown-session': 'followups.sourceError.unknownSession',
+    'archived-session': 'followups.sourceError.archivedSession',
+    'unsupported-session': 'followups.sourceError.unsupportedSession',
+    'invalid-session': 'followups.sourceError.invalidSession',
+  }
+
+  const FOLLOWUP_POLL_MS = 3000
+  const FOLLOWUP_BACKOFF_MAX_MS = 30000
+
   // ---------------------------------------------------------------- stores
 
   const openRequests = new Map()
@@ -1962,6 +3322,10 @@ function createClientPlugin(require) {
     // The tab and the strip share one signal: an action in either one reloads
     // both, so the sidebar badge and the list can never disagree.
     void loadAll()
+    // The Scheduled page registers this while mounted: focus/visibility and
+    // ordinary list actions also refresh the scoped follow-up rows. Unmounted
+    // pages leave it null, so follow-ups are never polled app-wide.
+    if (pageFollowupRefresh !== null) pageFollowupRefresh()
   }
 
   function setToast(sessionId, text) {
@@ -2096,6 +3460,7 @@ function createClientPlugin(require) {
       dueTimer = null
       void loadAll()
     }, wait)
+    if (typeof dueTimer?.unref === 'function') dueTimer.unref()
   }
 
   /**
@@ -2117,9 +3482,15 @@ function createClientPlugin(require) {
     return API + '/list-all' + scopeQuery(scope)
   }
 
-  /** The `/clear-history` URL for the same scope the list is showing. */
-  function clearHistoryUrl(scope) {
-    return API + '/clear-history' + scopeQuery(scope)
+  /**
+   * The `/clear-history` URL for the same scope the list is showing.
+   *
+   * The current client explicitly opts into clearing settled follow-ups; an old
+   * request shape still clears only scheduled messages on the Host.
+   */
+  function clearHistoryUrl(scope, includeFollowups) {
+    const base = API + '/clear-history' + scopeQuery(scope)
+    return includeFollowups === true ? base + '&includeFollowups=true' : base
   }
 
   /**
@@ -2202,6 +3573,218 @@ function createClientPlugin(require) {
       throw error
     })
     return targetInFlight
+  }
+
+  // ---------------------------------------------------------------- follow-up store
+
+  /**
+   * Scoped `/followups/list` store.
+   *
+   * Only the mounted Scheduled page activates the watcher; while it is active
+   * and the list reports pending (`waiting` + `firing`) rows, one non-overlapping
+   * timer refresh runs about every three seconds. Errors keep the last good
+   * rows, double the delay up to 30 s, and a successful refresh resets it.
+   */
+  const followupState = {
+    items: [],
+    pending: 0,
+    clearable: 0,
+    loaded: false,
+    loading: false,
+    error: null,
+    scope: { kind: 'all' },
+    nowMs: 0,
+  }
+  let followupVersion = 0
+  const followupListeners = new Set()
+  let followupInFlight = null
+  let followupRequestSeq = 0
+  let followupScope = { kind: 'all' }
+  let followupWatch = false
+  let followupTimer = null
+  let followupBackoffMs = FOLLOWUP_POLL_MS
+  let pageFollowupRefresh = null
+
+  function subscribeFollowups(listener) {
+    followupListeners.add(listener)
+    return () => followupListeners.delete(listener)
+  }
+
+  function followupSnapshot() {
+    return followupVersion
+  }
+
+  function emitFollowups(patch) {
+    if (patch !== undefined) Object.assign(followupState, patch)
+    followupVersion += 1
+    for (const listener of [...followupListeners]) listener()
+  }
+
+  function normalizeFollowupScope(scope) {
+    if (scope !== null && scope !== undefined
+      && scope.kind === 'workspace'
+      && typeof scope.workspaceId === 'string'
+      && scope.workspaceId.length > 0) {
+      return { kind: 'workspace', workspaceId: scope.workspaceId }
+    }
+    return { kind: 'all' }
+  }
+
+  function sameFollowupScope(left, right) {
+    return left.kind === right.kind
+      && (left.kind === 'all' || left.workspaceId === right.workspaceId)
+  }
+
+  function followupListUrl(scope) {
+    return API + '/followups/list' + scopeQuery(scope)
+  }
+
+  function followupSourcesUrl(sessionId) {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return API + '/followups/sources'
+    return API + '/followups/sources?sessionId=' + encodeURIComponent(sessionId)
+  }
+
+  function followupActionUrl(action) {
+    return API + '/followups/' + action
+  }
+
+  function clearFollowupTimer() {
+    if (followupTimer !== null) {
+      clearTimeout(followupTimer)
+      followupTimer = null
+    }
+  }
+
+  function armFollowupTimer(waitMs) {
+    clearFollowupTimer()
+    if (!followupWatch) return
+    if (!(followupState.pending > 0)) return
+    const wait = Number.isFinite(waitMs) ? Math.max(0, waitMs) : followupBackoffMs
+    followupTimer = setTimeout(() => {
+      followupTimer = null
+      if (!followupWatch) return
+      if (!(followupState.pending > 0)) return
+      if (followupInFlight !== null) {
+        armFollowupTimer()
+        return
+      }
+      void loadFollowups(false)
+    }, wait)
+    if (typeof followupTimer?.unref === 'function') followupTimer.unref()
+  }
+
+  function setFollowupWatcher(active) {
+    const next = active === true
+    if (followupWatch === next) {
+      if (next && followupTimer === null && followupState.pending > 0) armFollowupTimer(FOLLOWUP_POLL_MS)
+      return
+    }
+    followupWatch = next
+    if (!followupWatch) {
+      clearFollowupTimer()
+      return
+    }
+    if (followupState.pending > 0) armFollowupTimer(FOLLOWUP_POLL_MS)
+  }
+
+  /**
+   * Load the scoped follow-up list. `force` lets an explicit action supersede an
+   * older in-flight request while the sequence number keeps the stale answer
+   * from touching state.
+   */
+  function loadFollowups(force) {
+    if (followupInFlight !== null && force !== true) return followupInFlight
+    const scope = followupScope
+    followupRequestSeq += 1
+    const seq = followupRequestSeq
+    emitFollowups({ loading: true })
+    const promise = requestJson(followupListUrl(scope), { method: 'GET' }).then((value) => {
+      if (seq === followupRequestSeq) {
+        const rawItems = Array.isArray(value?.items) ? value.items : []
+        const items = rawItems.filter(row => row !== null && row !== undefined && typeof row === 'object')
+        const pending = Number.isFinite(value?.pending) && value.pending >= 0
+          ? Math.trunc(value.pending)
+          : countFollowupPending(items)
+        const clearable = Number.isFinite(value?.clearable) && value.clearable >= 0
+          ? Math.trunc(value.clearable)
+          : countFollowupClearable(items)
+        followupBackoffMs = FOLLOWUP_POLL_MS
+        emitFollowups({
+          items,
+          pending,
+          clearable,
+          loaded: true,
+          loading: false,
+          error: null,
+          scope,
+          nowMs: Number.isFinite(value?.now) ? value.now : Date.now(),
+        })
+      }
+      return true
+    }, (error) => {
+      if (seq === followupRequestSeq) {
+        followupBackoffMs = Math.min(Math.max(FOLLOWUP_POLL_MS, followupBackoffMs * 2), FOLLOWUP_BACKOFF_MAX_MS)
+        // Preserve the last good rows and counts; only the error changes.
+        emitFollowups({ loaded: true, loading: false, error })
+      }
+      return false
+    }).then((ok) => {
+      if (seq === followupRequestSeq) {
+        followupInFlight = null
+        armFollowupTimer()
+      }
+      return ok
+    })
+    followupInFlight = promise
+    return promise
+  }
+
+  /** Immediate refresh used by mount, actions, focus and visibility return. */
+  function refreshFollowupsNow() {
+    clearFollowupTimer()
+    return loadFollowups(true)
+  }
+
+  /**
+   * Point the follow-up store at another destination scope. Rows from the old
+   * scope are filtered immediately so a count never disagrees with the filter
+   * while the fresh request runs.
+   */
+  function setFollowupScope(scope) {
+    const next = normalizeFollowupScope(scope)
+    if (sameFollowupScope(next, followupScope)) return false
+    followupScope = next
+    const items = filterFollowupsByScope(followupState.items, next)
+    emitFollowups({
+      scope: next,
+      items,
+      pending: countFollowupPending(items),
+      clearable: countFollowupClearable(items),
+      error: null,
+    })
+    followupBackoffMs = FOLLOWUP_POLL_MS
+    void loadFollowups(true)
+    return true
+  }
+
+  /** Replace one row in place (or insert it) after a create/action response. */
+  function upsertFollowup(row) {
+    if (row === null || row === undefined || typeof row !== 'object' || typeof row.id !== 'string') return false
+    if (!followupInScope(row, followupScope)) return false
+    const current = followupState.items
+    const index = current.findIndex(item => item !== null && item !== undefined && item.id === row.id)
+    const items = index >= 0
+      ? current.map((item, position) => (position === index ? row : item))
+      : [row, ...current]
+    emitFollowups({ items, pending: countFollowupPending(items) })
+    if (followupWatch) armFollowupTimer(FOLLOWUP_POLL_MS)
+    return true
+  }
+
+  function removeFollowup(id) {
+    if (typeof id !== 'string') return
+    const items = followupState.items.filter(item => item === null || item === undefined || item.id !== id)
+    emitFollowups({ items, pending: countFollowupPending(items) })
   }
 
   // ---------------------------------------------------------------- tab helpers (pure)
@@ -2737,6 +4320,588 @@ function createClientPlugin(require) {
     })
   }
 
+  // ---------------------------------------------------------------- follow-up helpers (pure)
+
+  function normalizeTiming(timing) {
+    return typeof timing === 'string' && Object.prototype.hasOwnProperty.call(FOLLOWUP_TIMING_KEYS, timing)
+      ? timing
+      : 'unknown'
+  }
+
+  function timingHintKey(timing) {
+    return FOLLOWUP_TIMING_KEYS[normalizeTiming(timing)]
+  }
+
+  function followupErrorText(t, error) {
+    const code = typeof error?.code === 'string' ? error.code : undefined
+    if (code !== undefined && Object.prototype.hasOwnProperty.call(FOLLOWUP_ERROR_KEYS, code)) {
+      return t(FOLLOWUP_ERROR_KEYS[code])
+    }
+    if (code !== undefined && Object.prototype.hasOwnProperty.call(ERROR_KEYS, code)) {
+      return t(ERROR_KEYS[code])
+    }
+    return t('followups.error.generic')
+  }
+
+  function sourceLookupErrorKey(code) {
+    if (typeof code === 'string' && Object.prototype.hasOwnProperty.call(FOLLOWUP_SOURCE_ERROR_KEYS, code)) {
+      return FOLLOWUP_SOURCE_ERROR_KEYS[code]
+    }
+    return 'followups.sourceError.generic'
+  }
+
+  /** Bound Host diagnostic text for a failed row; never throws on odd shapes. */
+  function safeBoundError(error) {
+    const raw = typeof error === 'string' ? error : (typeof error?.message === 'string' ? error.message : '')
+    // eslint-disable-next-line no-control-regex
+    return raw.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 500)
+  }
+
+  function normalizeSourceRow(row) {
+    if (row === null || row === undefined || typeof row !== 'object') return null
+    const id = typeof row.id === 'string' && row.id.length > 0 ? row.id : ''
+    if (id.length === 0) return null
+    const title = typeof row.title === 'string' ? row.title.trim() : ''
+    const shortId = typeof row.shortId === 'string' && row.shortId.length > 0 ? row.shortId : id.slice(0, 8)
+    return {
+      id,
+      title,
+      shortId,
+      workspaceId: typeof row.workspaceId === 'string' && row.workspaceId.length > 0 ? row.workspaceId : undefined,
+      workspaceTitle: typeof row.workspaceTitle === 'string' && row.workspaceTitle.length > 0 ? row.workspaceTitle : undefined,
+      workspacePath: typeof row.workspacePath === 'string' && row.workspacePath.length > 0 ? row.workspacePath : undefined,
+      updatedAt: typeof row.updatedAt === 'number' || typeof row.updatedAt === 'string' ? row.updatedAt : undefined,
+      blank: row.blank === true,
+    }
+  }
+
+  function sourceTimestamp(value) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+    if (typeof value === 'string' && value.length > 0) {
+      const parsed = Date.parse(value)
+      if (Number.isFinite(parsed)) return parsed
+    }
+    return -Infinity
+  }
+
+  function isBlankSource(row) {
+    return row !== null && row !== undefined && row.blank === true
+  }
+
+  function sourceTitleOf(t, row) {
+    if (row === null || row === undefined) return t('followups.unknownSource')
+    const title = typeof row.title === 'string' ? row.title.trim() : ''
+    if (title.length > 0) return title
+    const shortId = typeof row.shortId === 'string' && row.shortId.length > 0
+      ? row.shortId
+      : (typeof row.id === 'string' && row.id.length > 0 ? row.id.slice(0, 8) : '')
+    return shortId.length > 0 ? shortId : t('followups.unknownSource')
+  }
+
+  function followupSourceTitle(t, row) {
+    if (row === null || row === undefined) return t('followups.unknownSource')
+    const title = typeof row.sourceTitle === 'string' ? row.sourceTitle.trim() : ''
+    if (title.length > 0) return title
+    const shortId = typeof row.sourceShortId === 'string' && row.sourceShortId.length > 0
+      ? row.sourceShortId
+      : (typeof row.sourceSessionId === 'string' && row.sourceSessionId.length > 0 ? row.sourceSessionId.slice(0, 8) : '')
+    return shortId.length > 0 ? shortId : t('followups.unknownSource')
+  }
+
+  function followupDestinationTitle(t, row) {
+    const title = typeof row?.targetWorkspaceTitle === 'string' ? row.targetWorkspaceTitle.trim() : ''
+    if (title.length > 0) return title
+    const path = typeof row?.targetWorkspacePath === 'string' ? row.targetWorkspacePath.trim() : ''
+    return path.length > 0 ? path : t('followups.unknownWorkspace')
+  }
+
+  /** All eligible non-blank rows, newest first. */
+  function sortSourceRows(items) {
+    const rows = Array.isArray(items) ? items.filter(row => row !== null && row !== undefined && typeof row === 'object' && !isBlankSource(row)) : []
+    return rows.map((row, index) => ({ row, index }))
+      .sort((left, right) => {
+        const first = sourceTimestamp(left.row.updatedAt)
+        const second = sourceTimestamp(right.row.updatedAt)
+        if (first !== second) return second - first
+        return left.index - right.index
+      })
+      .map(entry => entry.row)
+  }
+
+  function latestSourceRows(items, limit) {
+    const max = Number.isFinite(limit) && limit >= 0 ? Math.trunc(limit) : 5
+    return sortSourceRows(items).slice(0, max)
+  }
+
+  function sourceMatchesQuery(row, needle) {
+    if (needle.length === 0) return true
+    const fields = [row?.title, row?.workspaceTitle, row?.workspacePath, row?.id, row?.shortId]
+    return fields.some(field => typeof field === 'string' && field.toLowerCase().includes(needle))
+  }
+
+  /** Search every eligible non-blank row by title, workspace or ID. */
+  function searchSourceRows(items, query) {
+    const needle = String(query ?? '').trim().toLowerCase()
+    return sortSourceRows(items).filter(row => sourceMatchesQuery(row, needle))
+  }
+
+  function sourceListModel(items, query) {
+    const all = sortSourceRows(items)
+    const eligibleCount = Array.isArray(items) ? items.filter(row => row !== null && row !== undefined && typeof row === 'object').length : 0
+    const needsFilter = eligibleCount > 5 || all.length > 5
+    const needle = String(query ?? '').trim().toLowerCase()
+    const rows = needle.length === 0 ? all.slice(0, 5) : all.filter(row => sourceMatchesQuery(row, needle))
+    return { needsFilter, rows, totalNonblank: all.length }
+  }
+
+  function findWorkspaceById(workspaces, id) {
+    if (typeof id !== 'string' || id.length === 0 || !Array.isArray(workspaces)) return null
+    for (const workspace of workspaces) {
+      if (workspace !== null && workspace !== undefined && workspace.id === id) return workspace
+    }
+    return null
+  }
+
+  function workspaceDisplayOf(workspace) {
+    const id = typeof workspace?.id === 'string' ? workspace.id : ''
+    const title = typeof workspace?.title === 'string' ? workspace.title.trim() : ''
+    const path = typeof workspace?.path === 'string' ? workspace.path.trim() : ''
+    return { id, title: title.length > 0 ? title : (path.length > 0 ? path : id), rawTitle: title, path }
+  }
+
+  function workspaceTitleIsDuplicate(workspaces, workspace) {
+    const raw = typeof workspace?.title === 'string' ? workspace.title.trim() : ''
+    if (raw.length === 0 || !Array.isArray(workspaces)) return false
+    let count = 0
+    for (const candidate of workspaces) {
+      if (candidate !== null && candidate !== undefined && typeof candidate.title === 'string' && candidate.title.trim() === raw) {
+        count += 1
+        if (count > 1) return true
+      }
+    }
+    return false
+  }
+
+  function workspaceOptionLabel(workspace, workspaces) {
+    const display = workspaceDisplayOf(workspace)
+    if (display.path.length > 0 && display.rawTitle.length > 0 && workspaceTitleIsDuplicate(workspaces, workspace)) {
+      return display.rawTitle + ' — ' + display.path
+    }
+    return display.title
+  }
+
+  function workspaceInfoForRow(row, workspaces) {
+    const byId = findWorkspaceById(workspaces, row?.workspaceId)
+    if (byId !== null) {
+      const display = workspaceDisplayOf(byId)
+      return {
+        id: display.id,
+        title: display.rawTitle.length > 0 ? display.rawTitle : display.title,
+        path: display.path,
+        duplicate: workspaceTitleIsDuplicate(workspaces, byId),
+        found: true,
+      }
+    }
+    const title = typeof row?.workspaceTitle === 'string' ? row.workspaceTitle.trim() : ''
+    const path = typeof row?.workspacePath === 'string' ? row.workspacePath.trim() : ''
+    return {
+      id: typeof row?.workspaceId === 'string' ? row.workspaceId : '',
+      title: title.length > 0 ? title : path,
+      path,
+      duplicate: false,
+      found: false,
+    }
+  }
+
+  function sourceWorkspaceLine(t, row, workspaces) {
+    const info = workspaceInfoForRow(row, workspaces)
+    if (info.title.length === 0) return t('followups.ungrouped')
+    if (info.path.length > 0 && info.duplicate && info.path !== info.title) return info.title + ' — ' + info.path
+    return info.title
+  }
+
+  /** Relative time that does not depend on the host locale files. */
+  function relativeTimeText(t, updatedAt, nowMs, locale) {
+    const ms = sourceTimestamp(updatedAt)
+    if (!Number.isFinite(ms)) return ''
+    const now = Number.isFinite(nowMs) ? nowMs : Date.now()
+    const diff = Math.max(0, now - ms)
+    if (diff < 60_000) return t('followups.time.justNow')
+    if (diff < 3_600_000) return t('followups.time.minutesAgo', { count: Math.floor(diff / 60_000) })
+    if (diff < 86_400_000) return t('followups.time.hoursAgo', { count: Math.floor(diff / 3_600_000) })
+    if (diff < 7 * 86_400_000) return t('followups.time.daysAgo', { count: Math.floor(diff / 86_400_000) })
+    try {
+      return new Intl.DateTimeFormat(locale || currentLocale(), { month: 'short', day: 'numeric' }).format(new Date(ms))
+    } catch {
+      return ''
+    }
+  }
+
+  function sourceDuplicateTitles(rows) {
+    const counts = new Map()
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row === null || row === undefined) continue
+      const title = typeof row.title === 'string' ? row.title.trim().toLowerCase() : ''
+      if (title.length === 0) continue
+      counts.set(title, (counts.get(title) ?? 0) + 1)
+    }
+    return counts
+  }
+
+  function sourceNeedsShortId(row, duplicateCounts) {
+    const title = typeof row?.title === 'string' ? row.title.trim().toLowerCase() : ''
+    if (title.length === 0) return true
+    return (duplicateCounts?.get(title) ?? 0) > 1
+  }
+
+  function attachmentNamesOf(row) {
+    const raw = Array.isArray(row?.attachments) ? row.attachments : []
+    const names = []
+    for (const entry of raw) {
+      if (typeof entry === 'string' && entry.trim().length > 0) names.push(entry.trim())
+      else if (entry !== null && entry !== undefined && typeof entry.name === 'string' && entry.name.trim().length > 0) names.push(entry.name.trim())
+    }
+    return names
+  }
+
+  function followupAttachmentCount(row) {
+    const images = Number.isFinite(row?.imageCount) && row.imageCount > 0 ? Math.trunc(row.imageCount) : 0
+    const files = Number.isFinite(row?.fileCount) && row.fileCount > 0 ? Math.trunc(row.fileCount) : 0
+    if (images + files > 0) return images + files
+    return attachmentNamesOf(row).length
+  }
+
+  function followupPreview(t, row) {
+    const text = typeof row?.text === 'string' ? row.text : ''
+    if (text.trim().length > 0) return firstLine(text, 2)
+    const names = attachmentNamesOf(row)
+    const images = Number.isFinite(row?.imageCount) && row.imageCount > 0 ? Math.trunc(row.imageCount) : 0
+    const files = Number.isFinite(row?.fileCount) && row.fileCount > 0 ? Math.trunc(row.fileCount) : 0
+    if (names.length > 0) {
+      return names.join(', ') + (images > 0 ? ' · ' + t(images === 1 ? 'attachments.image' : 'attachments.images', { count: images }) : '')
+    }
+    if (images + files > 0) return attachmentSummary(t, images, files)
+    return t('panel.noText')
+  }
+
+  function pickWaitingReason(row) {
+    const reasons = Array.isArray(row?.waitingReasons) ? row.waitingReasons : null
+    if (reasons !== null) {
+      for (const candidate of FOLLOWUP_WAITING_PRIORITY) {
+        if (reasons.includes(candidate)) return candidate
+      }
+      return 'unknown'
+    }
+    const reason = typeof row?.waitingReason === 'string' ? row.waitingReason : 'unknown'
+    return Object.prototype.hasOwnProperty.call(FOLLOWUP_WAITING_KEYS, reason) ? reason : 'unknown'
+  }
+
+  /**
+   * Pure view model for one follow-up row. Keeps the status wording, tone and
+   * available actions in one place so the page and the tests agree.
+   */
+  function followupView(row) {
+    const status = typeof row?.status === 'string' ? row.status : 'unknown'
+    const recovery = typeof row?.recoveryAction === 'string' ? row.recoveryAction : null
+    const actions = {
+      openSource: typeof row?.sourceSessionId === 'string' && row.sourceSessionId.length > 0,
+      cancel: status === 'waiting',
+      retry: status === 'failed' && recovery === 'retry',
+      review: status === 'failed' && recovery === 'review',
+      dismiss: status === 'failed',
+      open: status === 'started' && typeof row?.newSessionId === 'string' && row.newSessionId.length > 0,
+    }
+    if (status === 'waiting') {
+      const reason = pickWaitingReason(row)
+      const tone = reason === 'needs-approval' || reason === 'needs-answer'
+        ? 'attention'
+        : (reason === 'stopped-without-answer' ? 'warn' : 'active')
+      return {
+        status,
+        kind: 'active',
+        key: FOLLOWUP_WAITING_KEYS[reason],
+        params: {},
+        detail: null,
+        tone,
+        actions,
+      }
+    }
+    if (status === 'firing') {
+      return { status, kind: 'active', key: 'followups.status.firing', params: {}, detail: null, tone: 'active', actions }
+    }
+    if (status === 'failed') {
+      const code = typeof row?.failureCode === 'string' ? row.failureCode : ''
+      const mapped = Object.prototype.hasOwnProperty.call(FOLLOWUP_FAILURE_KEYS, code) ? FOLLOWUP_FAILURE_KEYS[code] : null
+      const detail = mapped === null ? safeBoundError(row?.error) : ''
+      return {
+        status,
+        kind: 'active',
+        key: mapped,
+        params: {},
+        detail: detail.length > 0 ? detail : null,
+        tone: 'error',
+        actions,
+      }
+    }
+    if (status === 'started') {
+      return { status, kind: 'recent', key: 'followups.status.started', params: {}, detail: null, tone: 'done', actions }
+    }
+    if (status === 'cancelled') {
+      return { status, kind: 'recent', key: 'followups.status.cancelled', params: {}, detail: null, tone: 'muted', actions: { ...actions, openSource: false, cancel: false, retry: false, review: false, dismiss: false, open: false } }
+    }
+    return { status, kind: 'active', key: 'followups.status.unknown', params: {}, detail: null, tone: 'muted', actions }
+  }
+
+  function followupStatusText(t, row) {
+    const view = followupView(row)
+    if (typeof view.key === 'string' && view.key.length > 0) return t(view.key, view.params)
+    if (typeof view.detail === 'string' && view.detail.length > 0) return view.detail
+    return t('followups.failure.generic')
+  }
+
+  function reviewTargetId(row) {
+    if (typeof row?.newSessionId === 'string' && row.newSessionId.length > 0) return row.newSessionId
+    if (typeof row?.sourceSessionId === 'string' && row.sourceSessionId.length > 0) return row.sourceSessionId
+    return null
+  }
+
+  function countFollowupPending(rows) {
+    let count = 0
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row !== null && row !== undefined && (row.status === 'waiting' || row.status === 'firing')) count += 1
+    }
+    return count
+  }
+
+  function countFollowupClearable(rows) {
+    let count = 0
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row !== null && row !== undefined && (row.status === 'started' || row.status === 'cancelled')) count += 1
+    }
+    return count
+  }
+
+  function followupInScope(row, scope) {
+    const normalized = scope !== null && scope !== undefined && scope.kind === 'workspace' ? scope : { kind: 'all' }
+    if (normalized.kind === 'all') return true
+    return row !== null && row !== undefined && row.targetWorkspaceId === normalized.workspaceId
+  }
+
+  function filterFollowupsByScope(rows, scope) {
+    const list = Array.isArray(rows) ? rows : []
+    if (scope === null || scope === undefined || scope.kind !== 'workspace') return list
+    return list.filter(row => followupInScope(row, scope))
+  }
+
+  /**
+   * Pure validation for the dialog's primary action and field hints.
+   */
+  function followupSubmitState(input) {
+    const initializing = input?.initializing === true
+    const pickerOpen = input?.pickerOpen === true
+    const selected = input?.selected ?? null
+    const hasSelected = selected !== null && selected !== undefined
+      && typeof selected.id === 'string' && selected.id.length > 0
+    const workspaces = Array.isArray(input?.workspaces) ? input.workspaces : []
+    const override = typeof input?.destOverride === 'string' && input.destOverride.length > 0
+      ? input.destOverride
+      : null
+    const sourceWorkspaceId = hasSelected && typeof selected.workspaceId === 'string' && selected.workspaceId.length > 0
+      ? selected.workspaceId
+      : null
+    const intendedDestId = override ?? sourceWorkspaceId
+    const destWorkspace = intendedDestId === null ? null : findWorkspaceById(workspaces, intendedDestId)
+    let sourceProblem = null
+    if (!initializing) {
+      if (pickerOpen) sourceProblem = hasSelected ? 'followups.needSelection' : 'followups.needSource'
+      else if (!hasSelected) sourceProblem = 'followups.needSource'
+    }
+    let destProblem = null
+    let destWorkspaceId = null
+    if (!initializing) {
+      if (intendedDestId === null) destProblem = 'followups.destChoose'
+      else if (destWorkspace === null) destProblem = 'followups.destMissing'
+      else destWorkspaceId = destWorkspace.id
+    }
+    const text = typeof input?.text === 'string' ? input.text : ''
+    const hasText = text.trim().length > 0
+    const images = Array.isArray(input?.images) ? input.images : []
+    const files = Array.isArray(input?.files) ? input.files : []
+    const uploads = Array.isArray(input?.uploads) ? input.uploads : []
+    const validFiles = files.filter(file => file !== null && file !== undefined
+      && typeof file.fileId === 'string' && file.fileId.length > 0 && file.expired !== true).length
+    const expired = files.some(file => file !== null && file !== undefined && file.expired === true)
+    const uploadsBlocking = uploads.length > 0
+    const hasAttachment = images.length > 0 || validFiles > 0
+    const uploadProblem = expired
+      ? 'followups.attachmentsExpired'
+      : (uploadsBlocking ? 'followups.uploadsPending' : null)
+    const contentProblem = hasText || hasAttachment ? null : 'followups.contentEmpty'
+    const canSubmit = !initializing && !pickerOpen && hasSelected
+      && sourceProblem === null && destProblem === null && uploadProblem === null
+      && (hasText || hasAttachment)
+    return {
+      canSubmit,
+      sourceProblem,
+      destProblem,
+      contentProblem,
+      uploadProblem,
+      destWorkspaceId,
+      hasSelected,
+      hasText,
+      hasAttachment,
+      intendedDestId,
+    }
+  }
+
+  function followupCreatePayload(input) {
+    const images = Array.isArray(input?.images) ? input.images : []
+    const files = Array.isArray(input?.files) ? input.files : []
+    return {
+      id: String(input?.id ?? ''),
+      sourceSessionId: String(input?.sourceSessionId ?? ''),
+      targetWorkspaceId: String(input?.targetWorkspaceId ?? ''),
+      text: typeof input?.text === 'string' ? input.text : '',
+      images: images.map(image => ({
+        data: image.data,
+        mediaType: image.mediaType,
+        ...(typeof image.name === 'string' && image.name.length > 0 ? { name: image.name } : {}),
+      })),
+      fileIds: files
+        .filter(file => file !== null && file !== undefined
+          && typeof file.fileId === 'string' && file.fileId.length > 0 && file.expired !== true)
+        .map(file => file.fileId),
+      timeZone: typeof input?.timeZone === 'string' && input.timeZone.length > 0 ? input.timeZone : 'UTC',
+    }
+  }
+
+  /** Client UUID for one unchanged draft; reused across retries of that draft. */
+  function mintDraftId() {
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+    } catch {
+      // fall through to the manual form
+    }
+    const bytes = new Uint8Array(16)
+    let filled = false
+    try {
+      if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+        crypto.getRandomValues(bytes)
+        filled = true
+      }
+    } catch {
+      filled = false
+    }
+    if (!filled) {
+      for (let index = 0; index < bytes.length; index += 1) bytes[index] = Math.floor(Math.random() * 256)
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')
+    return hex.slice(0, 8) + '-' + hex.slice(8, 12) + '-' + hex.slice(12, 16) + '-' + hex.slice(16, 20) + '-' + hex.slice(20)
+  }
+
+  /**
+   * Pick the current non-blank root only when exactly one snapshot row is
+   * retained by the main view. Missing/ambiguous/blank answers null.
+   */
+  function pickPreselectedSession(byId) {
+    if (byId === null || byId === undefined || typeof byId !== 'object') return null
+    const entries = Object.entries(byId).filter(([, row]) => row !== null && row !== undefined && typeof row === 'object')
+    const mainRows = entries.filter(([, row]) => Number(row?.retainedBy?.mainView ?? 0) > 0)
+    if (mainRows.length !== 1) return null
+    const [key, row] = mainRows[0]
+    if (row.blank === true) return null
+    const explicit = typeof row.id === 'string' && row.id.length > 0
+      ? row.id
+      : (typeof row.sessionId === 'string' && row.sessionId.length > 0 ? row.sessionId : null)
+    const id = explicit ?? (typeof key === 'string' && key.length > 0 ? key : null)
+    return typeof id === 'string' && id.length > 0 ? id : null
+  }
+
+  function autoOpenDecision(input) {
+    const row = input?.row
+    const intent = input?.intent
+    const sessionId = typeof row?.newSessionId === 'string' && row.newSessionId.length > 0 ? row.newSessionId : null
+    const checks = {
+      intentMatches: intent !== null && intent !== undefined && typeof intent.id === 'string'
+        && row !== null && row !== undefined && intent.id === row.id && row.status === 'started',
+      unchangedScope: input?.unchangedScope === true,
+      focused: input?.focused === true,
+      visible: input?.visible === true,
+      panelActive: input?.activePanelId === PANEL_ID,
+      noDialogOrDraft: !(input?.hasDialog === true) && !(input?.hasDraft === true),
+      noActiveInput: !(input?.activeInput === true),
+      noPendingAction: !(input?.pendingAction === true),
+      hasSessionId: sessionId !== null,
+      canNavigate: input?.canNavigate === true,
+    }
+    const open = Object.values(checks).every(Boolean)
+    return { open, sessionId: open ? sessionId : null, checks }
+  }
+
+  function clearHistoryNotice(t, removed, followupsRemoved, followupsFailed) {
+    const parts = []
+    if (Number.isFinite(removed) && removed > 0) {
+      parts.push(t(removed === 1 ? 'panel.noticeClearedOne' : 'panel.noticeClearedMany', { count: removed }))
+    }
+    if (Number.isFinite(followupsRemoved) && followupsRemoved > 0) {
+      parts.push(t(followupsRemoved === 1 ? 'followups.clearedOne' : 'followups.clearedMany', { count: followupsRemoved }))
+    }
+    let text = parts.length > 0 ? parts.join(' · ') : t('followups.clearedNone')
+    if (Number.isFinite(followupsFailed) && followupsFailed > 0) {
+      text += ' ' + t('followups.clearedFailed', { count: followupsFailed })
+    }
+    return text
+  }
+
+  async function copyTextToClipboard(text) {
+    const value = String(text ?? '')
+    if (value.length === 0) return false
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard !== undefined
+        && navigator.clipboard !== null && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(value)
+        return true
+      }
+    } catch {
+      // fall through to the selection fallback
+    }
+    try {
+      if (typeof document === 'undefined' || document.body === undefined || document.body === null
+        || typeof document.createElement !== 'function') return false
+      const area = document.createElement('textarea')
+      area.value = value
+      area.setAttribute('readonly', '')
+      area.style.position = 'fixed'
+      area.style.top = '-1000px'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      if (typeof area.select === 'function') area.select()
+      const ok = typeof document.execCommand === 'function' && document.execCommand('copy') === true
+      if (typeof area.remove === 'function') area.remove()
+      else if (typeof document.body.removeChild === 'function') document.body.removeChild(area)
+      return ok
+    } catch {
+      return false
+    }
+  }
+
+  function layoutActivePanelId() {
+    try {
+      return services.layout?.panelInfo?.getSnapshot?.()?.activePanelId
+    } catch {
+      return undefined
+    }
+  }
+
+  function isEditableElement(element) {
+    if (element === null || element === undefined || typeof element !== 'object') return false
+    const tag = typeof element.tagName === 'string' ? element.tagName.toUpperCase() : ''
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+    return element.isContentEditable === true
+  }
+
 
   /**
    * The session's current model id, read from the same shared directory the
@@ -2890,7 +5055,23 @@ function createClientPlugin(require) {
    * service the scope never runs and the feature that needs it degrades to a
    * no-op.
    */
-  const services = { sessions: undefined, layout: undefined, modelDirectories: undefined }
+  const services = { sessions: undefined, layout: undefined, modelDirectories: undefined, uiWorkspace: undefined }
+  let servicesVersion = 0
+  const servicesListeners = new Set()
+
+  function subscribeServices(listener) {
+    servicesListeners.add(listener)
+    return () => servicesListeners.delete(listener)
+  }
+
+  function servicesSnapshot() {
+    return servicesVersion
+  }
+
+  function bumpServices() {
+    servicesVersion += 1
+    for (const listener of [...servicesListeners]) listener()
+  }
 
   function errorText(t, error) {
     const code = error?.code
@@ -2911,8 +5092,11 @@ function createClientPlugin(require) {
     }
     if (body?.ok !== true) {
       const failure = body?.error
+      const currentRow = failure?.current !== undefined ? failure.current : body?.current
       throw Object.assign(new Error(failure?.message ?? `HTTP ${response.status}`), {
         code: typeof failure?.code === 'string' ? failure.code : 'internal',
+        ...(currentRow !== undefined ? { current: currentRow } : {}),
+        statusCode: response.status,
       })
     }
     return body.value
@@ -4030,6 +6214,9 @@ function createClientPlugin(require) {
     const zone = useMemo(currentZone, [])
     const locale = useMemo(currentLocale, [])
     useSyncExternalStore(subscribeAll, allSnapshot, () => 0)
+    const followupVersion = useSyncExternalStore(subscribeFollowups, followupSnapshot, () => 0)
+    const servicesVersion = useSyncExternalStore(subscribeServices, servicesSnapshot, () => 0)
+    const followupHeadingId = useId()
     const items = allState.items
     const [busyId, setBusyId] = useState(null)
     const [confirmId, setConfirmId] = useState(null)
@@ -4043,27 +6230,233 @@ function createClientPlugin(require) {
     const [repeating, setRepeating] = useState(null)
     const refresh = useRefreshSignal()
 
+    // Follow-up UI state. Dialog drafts live inside FollowupDialog; the page
+    // keeps only row actions, notices and the in-memory auto-open intent.
+    const [dialogOpen, setDialogOpen] = useState(false)
+    const [followupBusyId, setFollowupBusyId] = useState(null)
+    const [cancelConfirmId, setCancelConfirmId] = useState(null)
+    const [recentOpen, setRecentOpen] = useState(false)
+    const [followupNotice, setFollowupNotice] = useState(null)
+    const [readyNotice, setReadyNotice] = useState(null)
+    const autoOpenRef = useRef(null)
+    const prevStatusRef = useRef(new Map())
+    const transitionsInitializedRef = useRef(false)
+    const suppressReadyIdRef = useRef(null)
+    const dialogOpenRef = useRef(false)
+    const editingRef = useRef(null)
+    const confirmClearRef = useRef(false)
+    const pendingActionsRef = useRef(0)
+    const mountedRef = useRef(false)
+    const followupBusyRef = useRef(false)
+    const scopeRef = useRef('all')
+
+    const effectiveScope = scope === 'workspace' && workspaceFilter !== null
+      ? { kind: 'workspace', workspaceId: workspaceFilter.workspaceId }
+      : { kind: 'all' }
+    const scopeKey = effectiveScope.kind === 'workspace' ? 'workspace:' + effectiveScope.workspaceId : 'all'
+    dialogOpenRef.current = dialogOpen
+    editingRef.current = editing
+    confirmClearRef.current = confirmClear
+    scopeRef.current = scopeKey
+
+    const dropAutoOpen = () => {
+      autoOpenRef.current = null
+    }
+    const beginPendingAction = () => {
+      pendingActionsRef.current = (pendingActionsRef.current ?? 0) + 1
+    }
+    const endPendingAction = () => {
+      pendingActionsRef.current = Math.max(0, (pendingActionsRef.current ?? 0) - 1)
+    }
+    const setDialogOpenTracked = (open) => {
+      dialogOpenRef.current = open
+      setDialogOpen(open)
+    }
+    const setEditingTracked = (value) => {
+      editingRef.current = value
+      setEditing(value)
+    }
+    const setConfirmClearTracked = (value) => {
+      confirmClearRef.current = value
+      setConfirmClear(value)
+    }
+
     useEffect(() => {
+      mountedRef.current = true
+      pageFollowupRefresh = () => {
+        void refreshFollowupsNow()
+      }
       void loadAll()
+      void refreshFollowupsNow()
+      const pageVisible = () => typeof document === 'undefined' || document.visibilityState !== 'hidden'
+      setFollowupWatcher(pageVisible())
       const onFocus = () => {
         bumpRefresh()
       }
-      const onVisible = () => {
-        if (typeof document === 'undefined' || document.visibilityState === 'visible') bumpRefresh()
+      const onBlur = () => {
+        autoOpenRef.current = null
       }
-      window.addEventListener('focus', onFocus)
-      document.addEventListener('visibilitychange', onVisible)
+      const onOffline = () => {
+        autoOpenRef.current = null
+      }
+      const onVisible = () => {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+          setFollowupWatcher(true)
+          bumpRefresh()
+        } else {
+          autoOpenRef.current = null
+          setFollowupWatcher(false)
+        }
+      }
+      const hasWindow = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+      const hasDocument = typeof document !== 'undefined' && typeof document.addEventListener === 'function'
+      if (hasWindow) {
+        window.addEventListener('focus', onFocus)
+        window.addEventListener('blur', onBlur)
+        window.addEventListener('offline', onOffline)
+      }
+      if (hasDocument) document.addEventListener('visibilitychange', onVisible)
       return () => {
-        window.removeEventListener('focus', onFocus)
-        document.removeEventListener('visibilitychange', onVisible)
+        mountedRef.current = false
+        pageFollowupRefresh = null
+        setFollowupWatcher(false)
+        autoOpenRef.current = null
+        if (hasWindow) {
+          window.removeEventListener('focus', onFocus)
+          window.removeEventListener('blur', onBlur)
+          window.removeEventListener('offline', onOffline)
+        }
+        if (hasDocument) document.removeEventListener('visibilitychange', onVisible)
       }
     }, [])
 
     useEffect(() => {
       if (notice === null) return undefined
-      const timer = setTimeout(() => setNotice(null), 5000)
+      const captured = notice
+      const timer = setTimeout(() => setNotice(current => (current === captured ? null : current)), 5000)
       return () => clearTimeout(timer)
     }, [notice])
+
+    useEffect(() => {
+      if (followupNotice === null) return undefined
+      const captured = followupNotice
+      const timer = setTimeout(() => setFollowupNotice(current => (current === captured ? null : current)), 9000)
+      return () => clearTimeout(timer)
+    }, [followupNotice])
+
+    // Keep the follow-up store pointed at the same All / This workspace scope
+    // as the scheduled list. Scope changes also drop any auto-open intent.
+    useEffect(() => {
+      setFollowupScope(effectiveScope)
+    }, [scopeKey])
+
+    useEffect(() => {
+      autoOpenRef.current = null
+    }, [scopeKey])
+
+    // Navigation (changing the active main panel) invalidates the in-memory
+    // intent before any late follow-up response could arrive.
+    useEffect(() => {
+      const info = services.layout?.panelInfo
+      if (info === null || info === undefined || typeof info.subscribe !== 'function') return undefined
+      const read = () => {
+        try {
+          return info.getSnapshot?.()?.activePanelId ?? null
+        } catch {
+          return null
+        }
+      }
+      let last = read()
+      if (last !== null && last !== PANEL_ID) autoOpenRef.current = null
+      const unsubscribe = info.subscribe(() => {
+        const next = read()
+        if (next !== last) {
+          last = next
+          autoOpenRef.current = null
+        }
+      })
+      return typeof unsubscribe === 'function' ? unsubscribe : undefined
+    }, [servicesVersion])
+
+    // Detect newly accepted follow-ups (ready notice), and consume the one
+    // in-memory auto-open intent only when every guard holds at that moment.
+    useEffect(() => {
+      const rows = followupState.items
+      if (!transitionsInitializedRef.current) {
+        if (!followupState.loaded) return
+        const baseline = new Map()
+        for (const row of rows) {
+          if (row !== null && row !== undefined && typeof row.id === 'string') baseline.set(row.id, row.status)
+        }
+        prevStatusRef.current = baseline
+        transitionsInitializedRef.current = true
+        if (followupState.error !== null) autoOpenRef.current = null
+        return
+      }
+      const statuses = prevStatusRef.current instanceof Map ? prevStatusRef.current : new Map()
+      prevStatusRef.current = statuses
+      const newlyStarted = []
+      for (const row of rows) {
+        if (row === null || row === undefined || typeof row.id !== 'string') continue
+        const previous = statuses.get(row.id)
+        if (row.status === 'started' && previous !== undefined && previous !== 'started') newlyStarted.push(row)
+        statuses.set(row.id, row.status)
+      }
+      if (followupState.error !== null) autoOpenRef.current = null
+      const intent = autoOpenRef.current
+      if (intent !== null) {
+        const row = rows.find(candidate => candidate !== null && candidate !== undefined && candidate.id === intent.id)
+        if (row === undefined) {
+          if (followupState.loaded && followupState.error === null) autoOpenRef.current = null
+        } else if (row.status === 'cancelled' || row.status === 'failed') {
+          autoOpenRef.current = null
+        } else if (row.status === 'started') {
+          // Consume first: no late response or second tick may reuse the intent.
+          autoOpenRef.current = null
+          const focused = typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+            ? document.hasFocus() === true
+            : false
+          const visible = typeof document !== 'undefined' && document.visibilityState === 'visible'
+          const decision = autoOpenDecision({
+            intent,
+            row,
+            unchangedScope: intent.scopeKey === scopeRef.current,
+            focused,
+            visible,
+            activePanelId: layoutActivePanelId(),
+            hasDialog: dialogOpenRef.current === true || editingRef.current !== null || confirmClearRef.current === true,
+            hasDraft: false,
+            activeInput: isEditableElement(typeof document === 'undefined' ? null : document.activeElement),
+            pendingAction: (pendingActionsRef.current ?? 0) > 0,
+            canNavigate: typeof services.uiWorkspace?.openSession === 'function',
+          })
+          if (decision.open) {
+            let opened = false
+            try {
+              services.uiWorkspace.openSession(decision.sessionId)
+              opened = true
+            } catch {
+              opened = false
+            }
+            if (opened) suppressReadyIdRef.current = row.id
+          }
+        }
+      }
+      let noticeRow = null
+      for (const row of newlyStarted) {
+        if (row.id === suppressReadyIdRef.current) continue
+        if (typeof row.newSessionId !== 'string' || row.newSessionId.length === 0) continue
+        if (noticeRow === null) {
+          noticeRow = row
+        } else {
+          const first = sourceTimestamp(row.promptAcceptedAt ?? row.updatedAt ?? row.createdAt)
+          const second = sourceTimestamp(noticeRow.promptAcceptedAt ?? noticeRow.updatedAt ?? noticeRow.createdAt)
+          if (first >= second) noticeRow = row
+        }
+      }
+      suppressReadyIdRef.current = null
+      if (noticeRow !== null) setReadyNotice({ id: noticeRow.id, sessionId: noticeRow.newSessionId })
+    }, [followupVersion, servicesVersion])
 
     // Resolve "This workspace" from the last open conversation. Without a
     // mapping the control stays hidden and the list stays on All.
@@ -4076,6 +6469,7 @@ function createClientPlugin(require) {
         if (filter === null) {
           setScope('all')
           setListScope({ kind: 'all' })
+          setFollowupScope({ kind: 'all' })
         }
       }
       if (targetCache.value !== null) apply(targetCache.value)
@@ -4100,6 +6494,8 @@ function createClientPlugin(require) {
     }, [refresh])
 
     const act = (record, path, noticeKey) => {
+      dropAutoOpen()
+      beginPendingAction()
       setBusyId(record.id)
       postJson(API + '/' + path, { id: record.id }).then(() => {
         if (path === 'cancel') clearToast()
@@ -4110,6 +6506,7 @@ function createClientPlugin(require) {
       }).then(() => {
         setBusyId(null)
         setConfirmId(null)
+        endPendingAction()
       })
     }
 
@@ -4122,12 +6519,25 @@ function createClientPlugin(require) {
      * than a guess made from the rows this tab happens to show.
      */
     const clearHistory = () => {
+      dropAutoOpen()
+      beginPendingAction()
       setClearing(true)
-      postJson(clearHistoryUrl(allScope), {}).then((value) => {
+      postJson(clearHistoryUrl(allScope, true), {}).then((value) => {
         const removed = Number.isFinite(value?.removed) && value.removed > 0 ? Math.trunc(value.removed) : 0
+        const followupsRemoved = Number.isFinite(value?.followupsRemoved) && value.followupsRemoved > 0
+          ? Math.trunc(value.followupsRemoved)
+          : 0
+        const rawFailed = value?.followupsFailed
+        const followupsFailed = Array.isArray(rawFailed)
+          ? rawFailed.length
+          : (Number.isFinite(rawFailed) && rawFailed > 0 ? Math.trunc(rawFailed) : 0)
         setSentOpen(false)
+        if (followupsRemoved > 0) {
+          setRecentOpen(false)
+          setReadyNotice(null)
+        }
         bumpRefresh()
-        setNotice(t(removed === 1 ? 'panel.noticeClearedOne' : 'panel.noticeClearedMany', { count: removed }))
+        setNotice(clearHistoryNotice(t, removed, followupsRemoved, followupsFailed))
       }, (error) => {
         // A 404 here means the page is newer than the Host half that is running:
         // the bundle is served from disk on a refresh, but the routes are only
@@ -4136,23 +6546,170 @@ function createClientPlugin(require) {
         setNotice(message.includes('404') ? t('panel.clearHistoryUnavailable') : errorText(t, error))
       }).then(() => {
         setClearing(false)
-        setConfirmClear(false)
+        setConfirmClearTracked(false)
+        endPendingAction()
       })
     }
 
     const openEditor = (record, element) => {
+      dropAutoOpen()
       let opener = element === undefined ? null : element
       if (opener === null && typeof document !== 'undefined' && document.activeElement !== null) {
         const card = document.activeElement.closest === undefined ? null : document.activeElement.closest('.dsm-card')
         if (card !== null && card !== undefined) opener = card
       }
-      setEditing({ id: record.id, opener })
+      setEditingTracked({ id: record.id, opener })
     }
 
     const closeEditor = () => {
-      setEditing(null)
+      setEditingTracked(null)
       bumpRefresh()
     }
+
+    const copySessionFeedback = (sessionId) => {
+      void copyTextToClipboard(sessionId).then((ok) => {
+        if (!mountedRef.current) return
+        setFollowupNotice({ type: 'text', text: t(ok ? 'followups.copied' : 'followups.copyFailed') })
+      })
+    }
+
+    const openKnownSession = (sessionId) => {
+      if (typeof sessionId !== 'string' || sessionId.length === 0) return
+      dropAutoOpen()
+      if (typeof services.uiWorkspace?.openSession === 'function') {
+        try {
+          services.uiWorkspace.openSession(sessionId)
+          return
+        } catch {
+          // fall through to the copy affordance
+        }
+      }
+      copySessionFeedback(sessionId)
+    }
+
+    const openFollowupDialog = () => {
+      dropAutoOpen()
+      setCancelConfirmId(null)
+      setDialogOpenTracked(true)
+    }
+
+    const closeFollowupDialog = () => {
+      setDialogOpenTracked(false)
+    }
+
+    const handleFollowupCreated = (row, info) => {
+      setDialogOpenTracked(false)
+      const currentScope = scopeRef.current
+      const targetWorkspaceId = typeof row?.targetWorkspaceId === 'string' ? row.targetWorkspaceId : ''
+      if (row === null || row === undefined || typeof row.id !== 'string') {
+        autoOpenRef.current = null
+        setFollowupNotice({ type: 'text', text: t('followups.noticeQueued') })
+        refreshFollowupsNow()
+        return
+      }
+      const inScope = row !== null && row !== undefined && typeof row.id === 'string'
+        && (currentScope === 'all' || currentScope === 'workspace:' + targetWorkspaceId)
+      if (inScope) {
+        upsertFollowup(row)
+        const visible = typeof document !== 'undefined' && document.visibilityState === 'visible'
+        const focused = typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+          ? document.hasFocus() === true
+          : false
+        const canArm = visible && focused && layoutActivePanelId() === PANEL_ID
+          && typeof services.uiWorkspace?.openSession === 'function'
+        autoOpenRef.current = canArm ? { id: row.id, scopeKey: currentScope } : null
+        setFollowupNotice({ type: 'queued', text: t('followups.noticeQueued'), armed: canArm })
+      } else {
+        autoOpenRef.current = null
+        const rowTitle = typeof row?.targetWorkspaceTitle === 'string' ? row.targetWorkspaceTitle.trim() : ''
+        const infoTitle = typeof info?.workspaceTitle === 'string' ? info.workspaceTitle.trim() : ''
+        const rowPath = typeof row?.targetWorkspacePath === 'string' ? row.targetWorkspacePath.trim() : ''
+        const workspaceName = rowTitle.length > 0
+          ? rowTitle
+          : (infoTitle.length > 0 ? infoTitle : (rowPath.length > 0 ? rowPath : t('followups.unknownWorkspace')))
+        setFollowupNotice({ type: 'hidden', workspace: workspaceName })
+      }
+      refreshFollowupsNow()
+    }
+
+    const actFollowup = (row, action) => {
+      if (row === null || row === undefined || typeof row.id !== 'string') return
+      if (followupBusyRef.current === true) return
+      dropAutoOpen()
+      followupBusyRef.current = true
+      beginPendingAction()
+      setFollowupBusyId(row.id)
+      setCancelConfirmId(null)
+      setFollowupNotice(null)
+      postJson(followupActionUrl(action), { id: row.id, updatedAt: row.updatedAt }).then((value) => {
+        if (!mountedRef.current) return
+        const next = value?.followup
+        if (next !== null && next !== undefined && typeof next === 'object') {
+          upsertFollowup(next)
+          if (action === 'cancel') {
+            setFollowupNotice({
+              type: 'text',
+              text: next.status === 'cancelled' ? t('followups.noticeCancelled') : t('followups.noticeChanged'),
+            })
+          } else if (action === 'dismiss') {
+            setFollowupNotice({ type: 'text', text: t('followups.noticeDismissed') })
+          } else if (action === 'retry') {
+            setFollowupNotice({ type: 'text', text: t('followups.noticeRetried') })
+          }
+        } else if (action === 'dismiss') {
+          removeFollowup(row.id)
+          setFollowupNotice({ type: 'text', text: t('followups.noticeDismissed') })
+        }
+        refreshFollowupsNow()
+      }, (error) => {
+        if (!mountedRef.current) return
+        const current = error?.current
+        if (current !== null && current !== undefined && typeof current === 'object') {
+          upsertFollowup(current)
+          setFollowupNotice({ type: 'text', text: t('followups.noticeChanged') })
+        } else {
+          setFollowupNotice({ type: 'text', text: followupErrorText(t, error) })
+        }
+        refreshFollowupsNow()
+      }).then(() => {
+        followupBusyRef.current = false
+        endPendingAction()
+        if (!mountedRef.current) return
+        setFollowupBusyId(null)
+        setCancelConfirmId(null)
+      })
+    }
+
+    const renderFollowupCard = (row) => h(FollowupCard, {
+      key: row.id,
+      t,
+      row,
+      busy: followupBusyId !== null,
+      confirming: cancelConfirmId === row.id && row.status === 'waiting',
+      canNavigate: typeof services.uiWorkspace?.openSession === 'function',
+      onOpenSource: (target) => {
+        dropAutoOpen()
+        openKnownSession(target?.sourceSessionId)
+      },
+      onAskCancel: (target) => {
+        dropAutoOpen()
+        setCancelConfirmId(target.id)
+      },
+      onKeepWaiting: () => setCancelConfirmId(null),
+      onCancel: (target) => actFollowup(target, 'cancel'),
+      onRetry: (target) => actFollowup(target, 'retry'),
+      onReview: (target) => {
+        dropAutoOpen()
+        const targetId = reviewTargetId(target)
+        if (targetId !== null) openKnownSession(targetId)
+        else setFollowupNotice({ type: 'text', text: t('followups.noSessionToOpen') })
+      },
+      onDismiss: (target) => actFollowup(target, 'dismiss'),
+      onOpenSession: (target) => {
+        dropAutoOpen()
+        openKnownSession(target?.newSessionId)
+      },
+    })
 
     const renderCard = (model) => h(RecordCard, {
       key: model.id,
@@ -4193,10 +6750,16 @@ function createClientPlugin(require) {
     }
 
     const chooseScope = (next) => {
+      dropAutoOpen()
       setScope(next)
-      setListScope(next === 'workspace' && workspaceFilter !== null
+      const nextScope = next === 'workspace' && workspaceFilter !== null
         ? { kind: 'workspace', workspaceId: workspaceFilter.workspaceId }
-        : { kind: 'all' })
+        : { kind: 'all' }
+      setListScope(nextScope)
+      setFollowupScope(nextScope)
+      setReadyNotice(null)
+      setFollowupNotice(null)
+      setCancelConfirmId(null)
     }
 
     const now = Date.now()
@@ -4211,47 +6774,187 @@ function createClientPlugin(require) {
     const count = countText(core.countPending(items))
     const firstLoad = !allState.loaded
     const failure = allState.error
-    const empty = !firstLoad && failure === null && items.length === 0
+    const followupItems = filterFollowupsByScope(followupState.items, effectiveScope)
+    const activeFollowups = followupItems.filter(row => row !== null && row !== undefined
+      && (row.status === 'waiting' || row.status === 'firing' || row.status === 'failed'))
+    const recentFollowups = followupItems.filter(row => row !== null && row !== undefined
+      && (row.status === 'started' || row.status === 'cancelled'))
+    const followupPending = Math.max(
+      Number.isFinite(followupState.pending) ? Math.trunc(followupState.pending) : 0,
+      countFollowupPending(followupItems),
+    )
+    const followupClearable = Math.max(
+      Number.isFinite(followupState.clearable) ? Math.trunc(followupState.clearable) : 0,
+      countFollowupClearable(followupItems),
+    )
+    const countLabel = t(count.key, count.params)
+      + (followupPending > 0
+        ? ' \u00B7 ' + t(followupPending === 1 ? 'panel.followupOne' : 'panel.followupMany', { count: followupPending })
+        : '')
+    const canNavigate = typeof services.uiWorkspace?.openSession === 'function'
+    let latestStarted = null
+    for (const row of recentFollowups) {
+      if (row.status !== 'started' || typeof row.newSessionId !== 'string' || row.newSessionId.length === 0) continue
+      if (latestStarted === null) {
+        latestStarted = row
+        continue
+      }
+      const first = sourceTimestamp(row.promptAcceptedAt ?? row.updatedAt ?? row.createdAt)
+      const second = sourceTimestamp(latestStarted.promptAcceptedAt ?? latestStarted.updatedAt ?? latestStarted.createdAt)
+      if (first >= second) latestStarted = row
+    }
+    const showClear = finishedCount > 0 || followupClearable > 0
+    const empty = !firstLoad && failure === null
+      && items.length === 0
+      && activeFollowups.length === 0
+      && recentFollowups.length === 0
+      && !repeatingModel.show
+      && followupState.loaded
+      && followupState.error === null
+
+    const openReadyNotice = () => {
+      if (readyNotice === null || typeof readyNotice.sessionId !== 'string') return
+      dropAutoOpen()
+      const sessionId = readyNotice.sessionId
+      if (typeof services.uiWorkspace?.openSession === 'function') {
+        try {
+          services.uiWorkspace.openSession(sessionId)
+          setReadyNotice(null)
+          return
+        } catch {
+          // fall through to copy
+        }
+      }
+      copySessionFeedback(sessionId)
+    }
+
+    const followupNoticeNode = followupNotice === null
+      ? null
+      : followupNotice.type === 'hidden'
+        ? h('div', { className: 'dsm-page-notice dsm-fu-hidden-notice' },
+          h('span', { role: 'status' }, t('followups.noticeQueuedHidden', { workspace: followupNotice.workspace })),
+          h('span', { 'aria-hidden': 'true' }, ' \u00B7 '),
+          h('button', {
+            type: 'button',
+            className: 'dsm-link dsm-fu-viewall',
+            onClick: () => {
+              setFollowupNotice(null)
+              setReadyNotice(null)
+              chooseScope('all')
+            },
+          }, t('followups.viewAll')))
+        : h('p', { className: 'dsm-page-notice', role: 'status' },
+          followupNotice.type === 'queued'
+            ? followupNotice.text + (followupNotice.armed === true ? ' ' + t('followups.noticeQueuedArmed') : '')
+            : followupNotice.text)
 
     return h('div', { className: 'dsm-page' },
       h('div', { className: 'dsm-page-inner' },
         h('header', { className: 'dsm-page-head' },
-          h('h1', { className: 'dsm-page-title' }, t('panel.title')),
-          h('p', { className: 'dsm-page-count' }, t(count.key, count.params)),
-          h('div', { className: 'dsm-page-tools' },
-            finishedCount > 0
-              ? h('button', {
+          h('div', { className: 'dsm-page-head-row' },
+            h('div', { className: 'dsm-page-heading' },
+              h('h1', { className: 'dsm-page-title' }, t('panel.title')),
+              h('p', { className: 'dsm-page-count' }, countLabel)),
+            h('div', { className: 'dsm-page-tools' },
+              h('button', {
                 type: 'button',
-                className: 'dsm-page-clear',
-                disabled: clearing,
-                title: t('panel.clearHistory'),
-                onClick: () => setConfirmClear(true),
-              }, t('panel.clearHistory'))
-              : null,
-            workspaceFilter === null
-              ? null
-              : h('div', { className: 'dsm-scope', role: 'group', 'aria-label': t('panel.scope') },
-                h('button', {
+                className: 'dsm-btn dsm-btn-primary dsm-fu-new',
+                onClick: openFollowupDialog,
+              }, t('followups.queueNew')),
+              showClear
+                ? h('button', {
                   type: 'button',
-                  className: 'dsm-scope-btn' + (scope === 'all' ? ' dsm-scope-on' : ''),
-                  'aria-pressed': scope === 'all',
-                  onClick: () => chooseScope('all'),
-                }, t('panel.scopeAll')),
-                h('button', {
-                  type: 'button',
-                  className: 'dsm-scope-btn' + (scope === 'workspace' ? ' dsm-scope-on' : ''),
-                  'aria-pressed': scope === 'workspace',
-                  title: workspaceFilter.workspaceTitle,
-                  onClick: () => chooseScope('workspace'),
-                }, t('panel.scopeWorkspace')))),
-          notice !== null ? h('p', { className: 'dsm-page-notice', role: 'status' }, notice) : null),
+                  className: 'dsm-page-clear',
+                  disabled: clearing,
+                  title: t('panel.clearHistory'),
+                  onClick: () => setConfirmClearTracked(true),
+                }, t('panel.clearHistory'))
+                : null,
+              workspaceFilter === null
+                ? null
+                : h('div', { className: 'dsm-scope', role: 'group', 'aria-label': t('panel.scope') },
+                  h('button', {
+                    type: 'button',
+                    className: 'dsm-scope-btn' + (scope === 'all' ? ' dsm-scope-on' : ''),
+                    'aria-pressed': scope === 'all',
+                    onClick: () => chooseScope('all'),
+                  }, t('panel.scopeAll')),
+                  h('button', {
+                    type: 'button',
+                    className: 'dsm-scope-btn' + (scope === 'workspace' ? ' dsm-scope-on' : ''),
+                    'aria-pressed': scope === 'workspace',
+                    title: workspaceFilter.workspaceTitle,
+                    onClick: () => chooseScope('workspace'),
+                  }, t('panel.scopeWorkspace'))))),
+          notice !== null ? h('p', { className: 'dsm-page-notice', role: 'status' }, notice) : null,
+          followupNoticeNode),
         failure !== null
           ? h('p', { className: 'dsm-error dsm-page-error', role: 'alert' },
             errorText(t, failure),
             ' ',
             h('button', { type: 'button', className: 'dsm-link', onClick: () => { void loadAll() } }, t('panel.retry')))
           : null,
-        firstLoad
+        followupState.error !== null
+          ? h('p', { className: 'dsm-error dsm-fu-list-error', role: 'alert' },
+            followupErrorText(t, followupState.error),
+            ' ',
+            h('button', {
+              type: 'button',
+              className: 'dsm-link',
+              onClick: () => { void refreshFollowupsNow() },
+            }, t('followups.retryLoad')))
+          : null,
+        readyNotice !== null && typeof readyNotice.sessionId === 'string'
+          ? h('div', { className: 'dsm-fu-ready' },
+            h('span', null, t('followups.readyNotice') + ' \u00B7 '),
+            h('button', {
+              type: 'button',
+              className: 'dsm-link dsm-fu-ready-open',
+              onClick: openReadyNotice,
+            }, canNavigate ? t('followups.open') : t('followups.copySessionId')),
+            canNavigate
+              ? null
+              : h('code', { className: 'dsm-fu-sessionid' }, readyNotice.sessionId),
+            h('button', {
+              type: 'button',
+              className: 'dsm-icon-btn dsm-fu-ready-dismiss',
+              'aria-label': t('dialog.close'),
+              title: t('dialog.close'),
+              onClick: () => setReadyNotice(null),
+            }, h(CloseIcon)))
+          : null,
+        activeFollowups.length > 0
+          ? h('section', { className: 'dsm-group dsm-fu-section', 'aria-labelledby': followupHeadingId },
+            h('h2', { id: followupHeadingId, className: 'dsm-group-head' },
+              t('followups.section') + ' (' + String(activeFollowups.length) + ')'),
+            h('div', { className: 'dsm-cards' }, ...activeFollowups.map(renderFollowupCard)))
+          : null,
+        recentFollowups.length > 0
+          ? h('section', { className: 'dsm-group dsm-fu-recent' },
+            h('div', { className: 'dsm-fu-recent-head' },
+              h('button', {
+                type: 'button',
+                className: 'dsm-group-head dsm-group-toggle',
+                'aria-expanded': recentOpen,
+                onClick: () => setRecentOpen(current => !current),
+              },
+                h('span', { className: 'dsm-group-caret', 'aria-hidden': 'true' }, recentOpen ? '\u25BE' : '\u25B8'),
+                h('span', null, t('followups.recentTitle') + ' (' + String(recentFollowups.length) + ')')),
+              latestStarted === null
+                ? null
+                : h('button', {
+                  type: 'button',
+                  className: 'dsm-link dsm-fu-open-latest',
+                  onClick: () => {
+                    dropAutoOpen()
+                    openKnownSession(latestStarted.newSessionId)
+                  },
+                }, canNavigate ? t('followups.openLatest') : t('followups.copySessionId'))),
+            recentOpen
+              ? h('div', { className: 'dsm-cards' }, ...recentFollowups.map(renderFollowupCard))
+              : null)
+          : null,
+        firstLoad || (!followupState.loaded && followupState.error === null && items.length === 0 && !repeatingModel.show)
           ? h('div', { className: 'dsm-loading' },
             h('span', { className: 'dsm-spinner dsm-spinner-dark', 'aria-hidden': 'true' }),
             h('span', null, t('panel.loading')))
@@ -4287,6 +6990,15 @@ function createClientPlugin(require) {
             onClose: closeEditor,
           })
           : null,
+        dialogOpen
+          ? h(FollowupDialog, {
+            t,
+            zone,
+            locale,
+            onClose: closeFollowupDialog,
+            onCreated: handleFollowupCreated,
+          })
+          : null,
         confirmClear
           ? h(ConfirmDialog, {
             t,
@@ -4297,7 +7009,7 @@ function createClientPlugin(require) {
             busy: clearing,
             onConfirm: clearHistory,
             onCancel: () => {
-              if (!clearing) setConfirmClear(false)
+              if (!clearing) setConfirmClearTracked(false)
             },
           })
           : null))
@@ -4307,15 +7019,16 @@ function createClientPlugin(require) {
 
   /** One attachment chip: thumbnail or file glyph, name, size, remove. */
   function AttachmentChip(props) {
-    const { t, name, bytes, image, src, onRemove } = props
+    const { t, name, bytes, image, src, warning, onRemove } = props
     const label = typeof name === 'string' && name.length > 0 ? name : t('attachments.file', { count: 1 })
-    return h('span', { className: 'dsm-attach' },
+    const warn = typeof warning === 'string' && warning.length > 0
+    return h('span', { className: 'dsm-attach' + (warn ? ' dsm-attach-failed' : '') },
       image === true && typeof src === 'string'
         ? h('img', { className: 'dsm-attach-thumb', src, alt: '', loading: 'lazy' })
         : h('span', { className: 'dsm-attach-icon', 'aria-hidden': 'true' }, h(FileGlyph)),
       h('span', { className: 'dsm-attach-body' },
         h('span', { className: 'dsm-attach-name', title: label }, label),
-        h('span', { className: 'dsm-attach-size' }, formatBytes(bytes))),
+        h('span', { className: 'dsm-attach-size' }, warn ? warning : formatBytes(bytes))),
       h('button', {
         type: 'button',
         className: 'dsm-attach-remove',
@@ -5059,6 +7772,1359 @@ function createClientPlugin(require) {
       document.body)
   }
 
+  // ---------------------------------------------------------------- follow-up card
+
+  /**
+   * One follow-up row in the Scheduled tab: source → destination route,
+   * two-line preview, attachment count, status line and only the actions the
+   * Host-defined state permits.
+   */
+  function FollowupCard(props) {
+    const {
+      t, row, busy, confirming, canNavigate,
+      onOpenSource, onAskCancel, onKeepWaiting, onCancel, onRetry, onReview, onDismiss, onOpenSession,
+    } = props
+    const view = followupView(row)
+    const statusText = followupStatusText(t, row)
+    const title = followupSourceTitle(t, row)
+    const destination = followupDestinationTitle(t, row)
+    const preview = followupPreview(t, row)
+    const attachmentCount = followupAttachmentCount(row)
+    const sourceAction = view.actions.openSource && row?.status !== 'cancelled' && typeof onOpenSource === 'function'
+    const sourceNode = sourceAction
+      ? h('button', {
+        type: 'button',
+        className: 'dsm-fu-source-btn',
+        disabled: busy,
+        title: canNavigate === true ? t('followups.openSource') : t('followups.copySessionId'),
+        'aria-label': canNavigate === true
+          ? t('followups.openSourceAria', { title })
+          : t('followups.openSourceCopyAria', { title }),
+        onClick: () => onOpenSource(row),
+      }, title)
+      : h('span', { className: 'dsm-fu-source-name' }, title)
+
+    const actionNodes = []
+    if (row?.status === 'failed') {
+      if (view.actions.retry) {
+        actionNodes.push(h('button', {
+          key: 'retry',
+          type: 'button',
+          className: 'dsm-fu-action',
+          disabled: busy,
+          onClick: () => onRetry(row),
+        }, t('followups.retry')))
+      }
+      if (view.actions.review) {
+        actionNodes.push(h('button', {
+          key: 'review',
+          type: 'button',
+          className: 'dsm-fu-action',
+          disabled: busy,
+          onClick: () => onReview(row),
+        }, t('followups.review')))
+      }
+      if (view.actions.dismiss) {
+        actionNodes.push(h('button', {
+          key: 'dismiss',
+          type: 'button',
+          className: 'dsm-fu-action',
+          disabled: busy,
+          onClick: () => onDismiss(row),
+        }, t('followups.dismiss')))
+      }
+    } else if (row?.status === 'waiting') {
+      if (confirming === true) {
+        actionNodes.push(h('div', {
+          key: 'cancel-confirm',
+          className: 'dsm-fu-inline-confirm',
+          role: 'group',
+          'aria-label': t('followups.cancelConfirm'),
+        },
+          h('span', { className: 'dsm-fu-confirm-text' }, t('followups.cancelConfirm')),
+          h('button', {
+            type: 'button',
+            className: 'dsm-fu-action',
+            disabled: busy,
+            onClick: onKeepWaiting,
+          }, t('followups.keepWaiting')),
+          h('button', {
+            type: 'button',
+            className: 'dsm-fu-action dsm-fu-action-danger',
+            disabled: busy,
+            onClick: () => onCancel(row),
+          }, t('followups.cancelFollowup'))))
+      } else {
+        actionNodes.push(h('button', {
+          key: 'cancel',
+          type: 'button',
+          className: 'dsm-fu-action',
+          disabled: busy,
+          onClick: () => onAskCancel(row),
+        }, t('followups.cancel')))
+      }
+    } else if (row?.status === 'started' && view.actions.open) {
+      actionNodes.push(h('button', {
+        key: 'open',
+        type: 'button',
+        className: 'dsm-fu-action dsm-fu-action-open',
+        disabled: busy,
+        onClick: () => onOpenSession(row),
+      }, canNavigate === true ? t('followups.open') : t('followups.copySessionId')))
+    }
+
+    return h('article', {
+      className: 'dsm-fu-card dsm-fu-card-' + String(row?.status ?? 'unknown')
+        + (view.kind === 'recent' ? ' dsm-fu-card-recent' : '')
+        + (view.tone === 'error' ? ' dsm-fu-card-failed' : ''),
+      'data-followup-id': typeof row?.id === 'string' ? row.id : undefined,
+    },
+      h('p', { className: 'dsm-fu-route' },
+        h('span', null, t('followups.afterPrefix')),
+        sourceNode,
+        h('span', null, t('followups.afterSuffix')),
+        h('span', { className: 'dsm-fu-dest' }, destination)),
+      h('p', { className: 'dsm-fu-preview' }, preview),
+      attachmentCount > 0
+        ? h('p', { className: 'dsm-fu-meta' },
+          h('span', { className: 'dsm-fu-attach-count' },
+            h(PaperclipGlyph),
+            h('span', null, attachmentCountText(t, attachmentCount))))
+        : null,
+      h('div', { className: 'dsm-fu-foot' },
+        h('p', { className: 'dsm-fu-status dsm-fu-status-' + view.tone }, statusText),
+        actionNodes.length > 0
+          ? h('div', { className: 'dsm-fu-actions' }, ...actionNodes)
+          : null),
+      canNavigate !== true && row?.status === 'started' && view.actions.open
+        ? h('code', { className: 'dsm-fu-sessionid' }, row.newSessionId)
+        : null)
+  }
+
+  // ---------------------------------------------------------------- follow-up dialog
+
+  /**
+   * Queue a new session after one source session finishes.
+   *
+   * The dialog owns its full draft: source selection (preselected only through a
+   * validated current nonblank root, otherwise an unselected picker), message
+   * and staged attachments, destination workspace override, timing hint and
+   * draft UUID. Draft state survives source/destination changes and failed
+   * saves; retries of an unchanged draft reuse the same UUID.
+   */
+  function FollowupDialog(props) {
+    const { t, zone, locale, onClose, onCreated } = props
+    const titleId = useId()
+    const pickerId = useId()
+    const optionBaseId = useId()
+    const messageId = useId()
+    const destSelectId = useId()
+    const idInputId = useId()
+    const tabLatestId = useId()
+    const tabIdId = useId()
+    const tabPanelId = useId()
+
+    const panelRef = useRef(null)
+    const pickerRef = useRef(null)
+    const listboxRef = useRef(null)
+    const textRef = useRef(null)
+    const fileInputRef = useRef(null)
+    const idInputRef = useRef(null)
+    const changeButtonRef = useRef(null)
+    const chooseButtonRef = useRef(null)
+    const restoreRef = useRef(null)
+    const aliveRef = useRef(true)
+    const submittingRef = useRef(false)
+    const dirtyRef = useRef(false)
+    const draftIdRef = useRef(null)
+    const selectedIdRef = useRef(null)
+    const initialCandidateRef = useRef(undefined)
+    if (initialCandidateRef.current === undefined) {
+      let byId = null
+      try {
+        byId = services.sessions?.list?.getSnapshot?.()?.byId ?? null
+      } catch {
+        byId = null
+      }
+      initialCandidateRef.current = pickPreselectedSession(byId)
+    }
+    const initialCandidate = initialCandidateRef.current
+
+    const listSeqRef = useRef(0)
+    const listAbortRef = useRef(null)
+    const lookupSeqRef = useRef(0)
+    const lookupAbortRef = useRef(null)
+    const timingSeqRef = useRef(0)
+    const cancelledUploadsRef = useRef(new Set())
+    const focusDoneRef = useRef(false)
+    const pickerFocusPendingRef = useRef(initialCandidate === null)
+    const wantMessageFocusRef = useRef(false)
+    const returnFocusToChangeRef = useRef(false)
+
+    const [initializing, setInitializing] = useState(initialCandidate !== null)
+    const [selected, setSelected] = useState(null)
+    const [selectedTiming, setSelectedTiming] = useState('unknown')
+    const [pickerOpen, setPickerOpen] = useState(initialCandidate === null)
+    const [pickerMode, setPickerMode] = useState('latest')
+    const [filterQuery, setFilterQuery] = useState('')
+    const [activeIndex, setActiveIndex] = useState(0)
+    const [idQuery, setIdQuery] = useState('')
+    const [idLookup, setIdLookup] = useState({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+    const [sourceData, setSourceData] = useState({
+      loaded: false,
+      loading: true,
+      error: null,
+      items: [],
+      workspaces: [],
+      now: Date.now(),
+      totalEligible: 0,
+    })
+    const [destOverride, setDestOverride] = useState(null)
+    const [text, setText] = useState('')
+    const [images, setImages] = useState([])
+    const [files, setFiles] = useState([])
+    const [uploads, setUploads] = useState([])
+    const [imageLimitHit, setImageLimitHit] = useState(false)
+    const [dropping, setDropping] = useState(false)
+    const [submitting, setSubmitting] = useState(false)
+    const [failure, setFailure] = useState(null)
+    const [confirmDiscard, setConfirmDiscard] = useState(false)
+
+    selectedIdRef.current = selected !== null && typeof selected.id === 'string' ? selected.id : null
+    dirtyRef.current = text.length > 0 || images.length > 0 || files.length > 0 || uploads.length > 0
+
+    const invalidateDraftId = () => {
+      draftIdRef.current = null
+    }
+
+    const abortList = () => {
+      listSeqRef.current += 1
+      try {
+        listAbortRef.current?.abort?.()
+      } catch {
+        // already finished
+      }
+      listAbortRef.current = null
+    }
+
+    const abortLookup = () => {
+      lookupSeqRef.current += 1
+      try {
+        lookupAbortRef.current?.abort?.()
+      } catch {
+        // already finished
+      }
+      lookupAbortRef.current = null
+    }
+
+    const refreshSources = () => {
+      abortList()
+      const seq = listSeqRef.current
+      let signal
+      try {
+        if (typeof AbortController === 'function') {
+          const controller = new AbortController()
+          listAbortRef.current = controller
+          signal = controller.signal
+        }
+      } catch {
+        signal = undefined
+      }
+      setSourceData(current => ({ ...current, loading: true, error: null }))
+      requestJson(followupSourcesUrl(), { method: 'GET', ...(signal === undefined ? {} : { signal }) }).then((value) => {
+        if (!aliveRef.current || seq !== listSeqRef.current) return
+        if (value?.available === false) {
+          setSourceData(current => ({
+            ...current,
+            loaded: true,
+            loading: false,
+            error: Object.assign(new Error(typeof value.reason === 'string' ? value.reason : 'unavailable'), { code: 'followups-unavailable' }),
+          }))
+          return
+        }
+        const items = Array.isArray(value?.items)
+          ? value.items.filter(row => row !== null && row !== undefined && typeof row === 'object' && typeof row.id === 'string' && row.id.length > 0)
+          : []
+        const workspaces = Array.isArray(value?.workspaces)
+          ? value.workspaces.filter(ws => ws !== null && ws !== undefined && typeof ws.id === 'string' && ws.id.length > 0)
+          : []
+        setSourceData({
+          loaded: true,
+          loading: false,
+          error: null,
+          items,
+          workspaces,
+          now: Number.isFinite(value?.now) ? value.now : Date.now(),
+          totalEligible: Number.isFinite(value?.totalEligible) ? value.totalEligible : items.length,
+        })
+      }, (error) => {
+        if (!aliveRef.current || seq !== listSeqRef.current) return
+        if (error?.name === 'AbortError' || error?.code === 'aborted') return
+        setSourceData(current => ({ ...current, loaded: true, loading: false, error }))
+      })
+    }
+
+    const runIdLookup = (rawValue) => {
+      const trimmed = String(rawValue ?? '').trim()
+      abortLookup()
+      const seq = lookupSeqRef.current
+      if (trimmed.length === 0) {
+        setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+        return
+      }
+      setIdLookup({ status: 'loading', query: trimmed, row: null, timing: 'unknown', errorKey: null })
+      let signal
+      try {
+        if (typeof AbortController === 'function') {
+          const controller = new AbortController()
+          lookupAbortRef.current = controller
+          signal = controller.signal
+        }
+      } catch {
+        signal = undefined
+      }
+      requestJson(followupSourcesUrl(trimmed), { method: 'GET', ...(signal === undefined ? {} : { signal }) }).then((value) => {
+        if (!aliveRef.current || seq !== lookupSeqRef.current) return
+        adoptLookupContext(value)
+        const row = normalizeSourceRow(value?.selected)
+        if (row === null) {
+          setIdLookup({
+            status: 'invalid',
+            query: trimmed,
+            row: null,
+            timing: 'unknown',
+            errorKey: sourceLookupErrorKey('invalid-session'),
+          })
+          return
+        }
+        setIdLookup({
+          status: 'valid',
+          query: trimmed,
+          row,
+          timing: normalizeTiming(value?.timing),
+          errorKey: null,
+        })
+      }, (error) => {
+        if (!aliveRef.current || seq !== lookupSeqRef.current) return
+        if (error?.name === 'AbortError' || error?.code === 'aborted') return
+        const code = typeof error?.code === 'string' ? error.code : ''
+        if (Object.prototype.hasOwnProperty.call(FOLLOWUP_SOURCE_ERROR_KEYS, code)) {
+          setIdLookup({
+            status: 'invalid',
+            query: trimmed,
+            row: null,
+            timing: 'unknown',
+            errorKey: sourceLookupErrorKey(code),
+          })
+        } else if (code === 'followups-unavailable') {
+          setIdLookup({
+            status: 'error',
+            query: trimmed,
+            row: null,
+            timing: 'unknown',
+            errorKey: 'followups.error.unavailable',
+          })
+        } else {
+          setIdLookup({
+            status: 'error',
+            query: trimmed,
+            row: null,
+            timing: 'unknown',
+            errorKey: 'followups.sourceError.generic',
+          })
+        }
+      })
+    }
+
+    const refreshSelectedTiming = (id) => {
+      timingSeqRef.current += 1
+      const seq = timingSeqRef.current
+      requestJson(followupSourcesUrl(id), { method: 'GET' }).then((value) => {
+        if (!aliveRef.current || seq !== timingSeqRef.current) return
+        if (selectedIdRef.current !== id) return
+        adoptLookupContext(value)
+        setSelectedTiming(normalizeTiming(value?.timing))
+      }, () => {
+        if (!aliveRef.current || seq !== timingSeqRef.current) return
+        if (selectedIdRef.current !== id) return
+        setSelectedTiming('unknown')
+      })
+    }
+
+    /**
+     * A source lookup returns the same envelope as the list. If the list request
+     * failed (or has not answered yet), borrow its workspaces — and rows when
+     * there were none — so an independent ID lookup stays fully usable.
+     */
+    const adoptLookupContext = (value) => {
+      const workspaces = Array.isArray(value?.workspaces)
+        ? value.workspaces.filter(workspace => workspace !== null && workspace !== undefined
+          && typeof workspace.id === 'string' && workspace.id.length > 0)
+        : []
+      const items = Array.isArray(value?.items)
+        ? value.items.filter(row => row !== null && row !== undefined && typeof row === 'object'
+          && typeof row.id === 'string' && row.id.length > 0)
+        : []
+      setSourceData((current) => {
+        let next = current
+        if (workspaces.length > 0 && current.workspaces.length === 0) {
+          next = { ...next, workspaces }
+        }
+        if (items.length > 0 && current.items.length === 0 && (current.error !== null || !current.loaded)) {
+          next = {
+            ...next,
+            items,
+            loaded: true,
+            loading: false,
+            error: null,
+            now: Number.isFinite(value?.now) ? value.now : next.now,
+            totalEligible: Number.isFinite(value?.totalEligible) ? value.totalEligible : items.length,
+          }
+        }
+        return next === current ? current : next
+      })
+    }
+
+    const selectSource = (row, timing, fromLatest) => {
+      const normalized = normalizeSourceRow(row)
+      if (normalized === null) return
+      abortLookup()
+      timingSeqRef.current += 1
+      if (selectedIdRef.current !== normalized.id) invalidateDraftId()
+      setFailure(null)
+      selectedIdRef.current = normalized.id
+      setSelected(normalized)
+      setSelectedTiming(normalizeTiming(timing))
+      setPickerOpen(false)
+      setInitializing(false)
+      setPickerMode('latest')
+      setFilterQuery('')
+      setActiveIndex(0)
+      setIdQuery('')
+      setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+      wantMessageFocusRef.current = true
+      if (fromLatest === true) refreshSelectedTiming(normalized.id)
+    }
+
+    const openPicker = () => {
+      abortLookup()
+      setPickerMode('latest')
+      setFilterQuery('')
+      setActiveIndex(0)
+      setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+      pickerFocusPendingRef.current = true
+      setPickerOpen(true)
+    }
+
+    const cancelChange = () => {
+      abortLookup()
+      timingSeqRef.current += 1
+      setPickerMode('latest')
+      setFilterQuery('')
+      setActiveIndex(0)
+      setIdQuery('')
+      setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+      returnFocusToChangeRef.current = true
+      setPickerOpen(false)
+    }
+
+    const requestClose = () => {
+      if (submittingRef.current) return
+      if (dirtyRef.current) {
+        setConfirmDiscard(true)
+        return
+      }
+      if (typeof onClose === 'function') onClose()
+    }
+
+    useEffect(() => {
+      aliveRef.current = true
+      restoreRef.current = typeof document === 'undefined' ? null : document.activeElement
+      const initialPanel = panelRef.current
+      if (initialPanel !== null && initialPanel !== undefined && typeof initialPanel.focus === 'function') {
+        try {
+          initialPanel.focus()
+        } catch {
+          // focus is best effort
+        }
+      }
+      const candidate = initialCandidate
+      if (candidate !== null) {
+        abortLookup()
+        const seq = lookupSeqRef.current
+        let signal
+        try {
+          if (typeof AbortController === 'function') {
+            const controller = new AbortController()
+            lookupAbortRef.current = controller
+            signal = controller.signal
+          }
+        } catch {
+          signal = undefined
+        }
+        requestJson(followupSourcesUrl(candidate), { method: 'GET', ...(signal === undefined ? {} : { signal }) }).then((value) => {
+          if (!aliveRef.current || seq !== lookupSeqRef.current) return
+          adoptLookupContext(value)
+          const row = normalizeSourceRow(value?.selected)
+          if (row !== null && row.blank !== true) {
+            selectedIdRef.current = row.id
+            setSelected(row)
+            setSelectedTiming(normalizeTiming(value?.timing))
+            setPickerOpen(false)
+            wantMessageFocusRef.current = true
+          } else {
+            setSelected(null)
+            setSelectedTiming('unknown')
+            pickerFocusPendingRef.current = true
+            setPickerOpen(true)
+          }
+          setInitializing(false)
+        }, (error) => {
+          if (!aliveRef.current || seq !== lookupSeqRef.current) return
+          if (error?.name === 'AbortError' || error?.code === 'aborted') return
+          setSelected(null)
+          setSelectedTiming('unknown')
+          pickerFocusPendingRef.current = true
+          setPickerOpen(true)
+          setInitializing(false)
+        })
+      }
+      refreshSources()
+      return () => {
+        aliveRef.current = false
+        abortList()
+        abortLookup()
+        timingSeqRef.current += 1
+        const opener = restoreRef.current
+        if (opener !== null && opener !== undefined && opener.isConnected !== false && typeof opener.focus === 'function') {
+          try {
+            opener.focus()
+          } catch {
+            // the opener left the document
+          }
+        }
+      }
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [])
+
+    useEffect(() => {
+      if (initializing) return
+      if (pickerOpen) {
+        if (pickerFocusPendingRef.current) {
+          pickerFocusPendingRef.current = false
+          const node = pickerRef.current
+          if (node !== null && node !== undefined && typeof node.focus === 'function') {
+            try {
+              node.focus()
+            } catch {
+              // focus is best effort
+            }
+          }
+        }
+        return
+      }
+      if (returnFocusToChangeRef.current) {
+        returnFocusToChangeRef.current = false
+        const target = selected !== null ? changeButtonRef.current : chooseButtonRef.current
+        if (target !== null && target !== undefined && typeof target.focus === 'function') {
+          try {
+            target.focus()
+          } catch {
+            // focus is best effort
+          }
+        }
+        return
+      }
+      if (wantMessageFocusRef.current) {
+        wantMessageFocusRef.current = false
+        focusDoneRef.current = true
+        const node = selected !== null ? textRef.current : null
+        if (node !== null && node !== undefined && typeof node.focus === 'function') {
+          try {
+            node.focus()
+          } catch {
+            // focus is best effort
+          }
+        }
+      } else if (!focusDoneRef.current) {
+        focusDoneRef.current = true
+        const node = selected !== null ? textRef.current : panelRef.current
+        if (node !== null && node !== undefined && typeof node.focus === 'function') {
+          try {
+            node.focus()
+          } catch {
+            // focus is best effort
+          }
+        }
+      }
+    }, [initializing, pickerOpen, selected !== null])
+
+    useEffect(() => {
+      const node = textRef.current
+      if (node === null || node === undefined || node.style === undefined || node.style === null) return
+      node.style.height = 'auto'
+      const raw = Number(node.scrollHeight)
+      if (!Number.isFinite(raw)) return
+      const limit = typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
+        ? Math.max(96, Math.min(200, Math.round(window.innerHeight * 0.35)))
+        : 180
+      node.style.height = String(Math.min(Math.max(raw, 80), limit)) + 'px'
+    }, [text])
+
+    const startUpload = (file) => {
+      if (!aliveRef.current || submittingRef.current) return
+      const localId = nextLocalId()
+      const name = typeof file?.name === 'string' && file.name.length > 0 ? file.name : 'file'
+      const bytes = Number.isFinite(file?.size) ? file.size : 0
+      setUploads(current => [...current, { localId, name, bytes, progress: 0, state: 'uploading', file }])
+      uploadFile(file, (fraction) => {
+        if (!aliveRef.current) return
+        setUploads(current => current.map(item => (item.localId === localId ? { ...item, progress: fraction } : item)))
+      }).then((value) => {
+        if (!aliveRef.current || cancelledUploadsRef.current.has(localId)) return
+        if (typeof value?.fileId !== 'string' || value.fileId.length === 0) {
+          setUploads(current => current.map(item => (item.localId === localId ? { ...item, state: 'failed' } : item)))
+          return
+        }
+        const uploaded = {
+          fileId: value.fileId,
+          name: typeof value.name === 'string' && value.name.length > 0 ? value.name : name,
+          bytes: Number.isFinite(value.bytes) ? value.bytes : bytes,
+        }
+        setUploads(current => current.filter(item => item.localId !== localId))
+        setFiles(current => (current.some(existing => existing.fileId === uploaded.fileId) ? current : [...current, uploaded]))
+        invalidateDraftId()
+        setFailure(null)
+      }, () => {
+        if (!aliveRef.current || cancelledUploadsRef.current.has(localId)) return
+        setUploads(current => current.map(item => (item.localId === localId ? { ...item, state: 'failed' } : item)))
+      })
+    }
+
+    const acceptFiles = async (fileList) => {
+      const list = [...(fileList ?? [])]
+      const maxImages = Number.isFinite(core.MAX_IMAGES) ? core.MAX_IMAGES : 10
+      let count = images.length
+      let hitLimit = false
+      for (const file of list) {
+        if (file === null || file === undefined) continue
+        const isImage = typeof file.type === 'string' && file.type.startsWith('image/')
+        if (!isImage) {
+          startUpload(file)
+          continue
+        }
+        if (count >= maxImages) {
+          hitLimit = true
+          continue
+        }
+        let dataUrl = null
+        try {
+          dataUrl = await readAsDataUrl(file)
+        } catch {
+          dataUrl = null
+        }
+        if (!aliveRef.current) return
+        if (typeof dataUrl !== 'string') continue
+        const comma = dataUrl.indexOf(',')
+        if (comma < 0) continue
+        count += 1
+        const image = {
+          localId: nextLocalId(),
+          mediaType: typeof file.type === 'string' && file.type.length > 0 ? file.type : 'image/png',
+          data: dataUrl.slice(comma + 1),
+          preview: dataUrl,
+          name: typeof file.name === 'string' ? file.name : '',
+          bytes: Number.isFinite(file.size) ? file.size : 0,
+        }
+        setImages(current => [...current, image])
+        invalidateDraftId()
+        setFailure(null)
+      }
+      if (hitLimit) setImageLimitHit(true)
+    }
+
+    const removeImage = (localId) => {
+      setImages(current => current.filter(image => image.localId !== localId))
+      invalidateDraftId()
+      setFailure(null)
+    }
+
+    const removeFile = (fileId) => {
+      setFiles(current => current.filter(file => file.fileId !== fileId))
+      invalidateDraftId()
+      setFailure(null)
+    }
+
+    const removeUpload = (localId) => {
+      cancelledUploadsRef.current.add(localId)
+      setUploads(current => current.filter(item => item.localId !== localId))
+      invalidateDraftId()
+      setFailure(null)
+    }
+
+    const retryUpload = (item) => {
+      removeUpload(item.localId)
+      if (item?.file !== undefined && item?.file !== null) startUpload(item.file)
+    }
+
+    const submitState = followupSubmitState({
+      initializing,
+      pickerOpen,
+      selected,
+      workspaces: sourceData.workspaces,
+      destOverride,
+      text,
+      images,
+      files,
+      uploads,
+    })
+    const destWorkspace = submitState.destWorkspaceId === null
+      ? null
+      : findWorkspaceById(sourceData.workspaces, submitState.destWorkspaceId)
+    const canSubmit = submitState.canSubmit && submitting !== true
+
+    const submit = () => {
+      if (submittingRef.current) return
+      if (!submitState.canSubmit || selected === null || typeof selected.id !== 'string') return
+      const targetWorkspaceId = submitState.destWorkspaceId
+      if (typeof targetWorkspaceId !== 'string' || targetWorkspaceId.length === 0) return
+      let draftId = draftIdRef.current
+      if (draftId === null) {
+        draftId = mintDraftId()
+        draftIdRef.current = draftId
+      }
+      submittingRef.current = true
+      setSubmitting(true)
+      setFailure(null)
+      const payload = followupCreatePayload({
+        id: draftId,
+        sourceSessionId: selected.id,
+        targetWorkspaceId,
+        text,
+        images,
+        files,
+        timeZone: zone,
+      })
+      postJson(API + '/followups/create', payload).then((value) => {
+        if (!aliveRef.current) return
+        submittingRef.current = false
+        setSubmitting(false)
+        const workspace = destWorkspace
+        const info = workspace === null
+          ? { workspaceId: targetWorkspaceId, workspaceTitle: '', workspacePath: '' }
+          : {
+            workspaceId: workspace.id,
+            workspaceTitle: workspaceDisplayOf(workspace).title,
+            workspacePath: typeof workspace.path === 'string' ? workspace.path : '',
+          }
+        if (typeof onCreated === 'function') onCreated(value?.followup, info)
+      }, (error) => {
+        if (!aliveRef.current) return
+        submittingRef.current = false
+        setSubmitting(false)
+        if (error?.code === 'unknown-file' || error?.code === 'unknown-receipt') {
+          setFiles(current => current.map(file => ({ ...file, expired: true })))
+        }
+        setFailure(error)
+      })
+    }
+
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        if (confirmDiscard) {
+          setConfirmDiscard(false)
+          return
+        }
+        if (submittingRef.current) return
+        if (pickerOpen) {
+          cancelChange()
+          return
+        }
+        requestClose()
+        return
+      }
+      if (event.key !== 'Tab') return
+      const node = panelRef.current
+      if (node === null || node === undefined || typeof node.querySelectorAll !== 'function') return
+      const focusable = [...node.querySelectorAll('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+        .filter(element => element !== null && element !== undefined && !String(element.className ?? '').includes('dsm-file-input'))
+      if (focusable.length === 0) return
+      const first = focusable[0]
+      const last = focusable[focusable.length - 1]
+      const active = typeof document === 'undefined' ? null : document.activeElement
+      if (event.shiftKey && active === first) {
+        event.preventDefault()
+        last.focus()
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault()
+        first.focus()
+      }
+    }
+
+    const eventHasFiles = (event) => {
+      const transfer = event?.dataTransfer ?? event?.clipboardData
+      if (transfer === null || transfer === undefined) return false
+      if (transfer.files !== undefined && transfer.files !== null && transfer.files.length > 0) return true
+      const types = transfer.types
+      if (types === undefined || types === null) return false
+      if (typeof types.includes === 'function') return types.includes('Files')
+      try {
+        return Array.from(types).includes('Files')
+      } catch {
+        return false
+      }
+    }
+
+    const model = sourceListModel(sourceData.items, filterQuery)
+    const listRows = model.rows
+    const activeRow = listRows.length === 0 ? -1 : Math.min(Math.max(activeIndex, 0), listRows.length - 1)
+    const optionIdOf = index => optionBaseId + '-option-' + String(index)
+    const duplicateCounts = sourceDuplicateTitles(sortSourceRows(sourceData.items))
+    const nowMs = Date.now()
+    const idTrimmed = idQuery.trim()
+    const currentLookup = idTrimmed.length === 0
+      ? { status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null }
+      : (idLookup.query === idTrimmed
+        ? idLookup
+        : { status: 'loading', query: idTrimmed, row: null, timing: 'unknown', errorKey: null })
+
+    const selectLatest = (row) => {
+      selectSource(row, 'unknown', true)
+    }
+
+    const selectPreview = (lookup) => {
+      if (lookup === null || lookup === undefined || lookup.status !== 'valid') return
+      if (lookup.query !== idTrimmed) return
+      selectSource(lookup.row, lookup.timing, false)
+    }
+
+    const onPickerKeyDown = (event) => {
+      if (pickerMode !== 'latest') return
+      const target = event.target
+      const tag = typeof target?.tagName === 'string' ? target.tagName.toUpperCase() : ''
+      if (event.key === 'ArrowDown') {
+        if (tag === 'INPUT') {
+          event.preventDefault()
+          const node = listboxRef.current
+          if (node !== null && node !== undefined && typeof node.focus === 'function') node.focus()
+          if (listRows.length > 0 && activeRow < 0) setActiveIndex(0)
+          return
+        }
+        if (listRows.length === 0) return
+        event.preventDefault()
+        setActiveIndex((activeRow + 1) % listRows.length)
+        return
+      }
+      if (event.key === 'ArrowUp') {
+        if (tag === 'INPUT') return
+        if (listRows.length === 0) return
+        event.preventDefault()
+        setActiveIndex((activeRow - 1 + listRows.length) % listRows.length)
+        return
+      }
+      if (event.key === 'Home' && tag !== 'INPUT') {
+        if (listRows.length === 0) return
+        event.preventDefault()
+        setActiveIndex(0)
+        return
+      }
+      if (event.key === 'End' && tag !== 'INPUT') {
+        if (listRows.length === 0) return
+        event.preventDefault()
+        setActiveIndex(listRows.length - 1)
+        return
+      }
+      if (event.key === 'Enter') {
+        if (tag === 'BUTTON' || tag === 'A') return
+        if (listRows.length === 0) return
+        if (tag === 'INPUT' || tag === 'TEXTAREA') {
+          event.preventDefault()
+          selectLatest(listRows[activeRow >= 0 ? activeRow : 0])
+          return
+        }
+        // The listbox or focused picker container handles Enter directly.
+        if (tag === '' || tag === 'DIV') {
+          event.preventDefault()
+          selectLatest(listRows[activeRow >= 0 ? activeRow : 0])
+        }
+      }
+    }
+
+    const changeMode = (mode) => {
+      if (mode === pickerMode) return
+      abortLookup()
+      setPickerMode(mode)
+      setActiveIndex(0)
+      if (mode === 'id') {
+        setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+        if (idQuery.trim().length > 0) runIdLookup(idQuery)
+      } else {
+        setIdLookup({ status: 'idle', query: '', row: null, timing: 'unknown', errorKey: null })
+      }
+    }
+
+    const renderLatest = () => {
+      if ((!sourceData.loaded || (sourceData.loading && sourceData.items.length === 0)) && sourceData.error === null) {
+        return h('div', { className: 'dsm-fu-state' },
+          h('span', { className: 'dsm-spinner dsm-spinner-dark', 'aria-hidden': 'true' }),
+          h('span', null, t('followups.sessionsLoading')))
+      }
+      const parts = []
+      if (sourceData.error !== null) {
+        const loadErrorText = sourceData.error?.code === 'followups-unavailable'
+          ? followupErrorText(t, sourceData.error)
+          : t('followups.sessionsError')
+        parts.push(h('div', { key: 'load-error', className: 'dsm-fu-state dsm-fu-state-error', role: 'alert' },
+          h('span', null, loadErrorText),
+          h('span', { 'aria-hidden': 'true' }, ' · '),
+          h('button', {
+            type: 'button',
+            className: 'dsm-link',
+            disabled: submitting,
+            onClick: refreshSources,
+          }, t('followups.retryLoad'))))
+      }
+      // The filter stays mounted while its query has no matches so the user
+      // can revise or clear it; only a successful answer can show no-match.
+      if (model.needsFilter && sourceData.loaded && !(sourceData.error !== null && sourceData.items.length === 0)) {
+        parts.push(h('input', {
+          key: 'filter',
+          className: 'dsm-input dsm-fu-filter',
+          type: 'search',
+          value: filterQuery,
+          'aria-label': t('followups.filterLabel'),
+          placeholder: t('followups.filterPlaceholder'),
+          autoComplete: 'off',
+          spellCheck: false,
+          disabled: submitting,
+          onChange: (event) => {
+            setFilterQuery(event.target.value)
+            setActiveIndex(0)
+          },
+        }))
+      }
+      // A failed load is never reported as an empty list.
+      if (sourceData.error === null && listRows.length === 0) {
+        if (model.totalNonblank === 0) {
+          parts.push(h('p', { key: 'empty', className: 'dsm-fu-state' }, t('followups.noSessions')))
+        } else {
+          parts.push(h('p', { key: 'nomatch', className: 'dsm-fu-state' }, t('followups.noMatches')))
+        }
+        return h(React.Fragment, null, ...parts)
+      }
+      if (listRows.length > 0) {
+        parts.push(h('div', {
+          key: 'list',
+          ref: listboxRef,
+          className: 'dsm-fu-listbox',
+          role: 'listbox',
+          tabIndex: 0,
+          'aria-label': t('followups.pickerLabel'),
+          'aria-activedescendant': activeRow >= 0 ? optionIdOf(activeRow) : undefined,
+        }, listRows.map((row, index) => {
+          const optionTitle = sourceTitleOf(t, row)
+          const metaParts = [sourceWorkspaceLine(t, row, sourceData.workspaces), relativeTimeText(t, row.updatedAt, nowMs, locale)]
+          if (sourceNeedsShortId(row, duplicateCounts)) metaParts.push(typeof row.shortId === 'string' && row.shortId.length > 0 ? row.shortId : String(row.id).slice(0, 8))
+          const meta = metaParts.filter(part => typeof part === 'string' && part.length > 0).join(' · ')
+          const selectedOption = selected !== null && selected.id === row.id
+          return h('div', {
+            key: row.id,
+            id: optionIdOf(index),
+            role: 'option',
+            'aria-selected': selectedOption ? 'true' : 'false',
+            className: 'dsm-fu-option'
+              + (index === activeRow ? ' dsm-fu-option-active' : '')
+              + (selectedOption ? ' dsm-fu-option-selected' : ''),
+            onMouseEnter: () => setActiveIndex(index),
+            onMouseDown: (event) => event.preventDefault(),
+            onClick: () => selectLatest(row),
+          },
+            h('span', { className: 'dsm-fu-option-main' },
+              h('span', { className: 'dsm-fu-option-title' }, optionTitle),
+              meta.length > 0 ? h('span', { className: 'dsm-fu-option-meta' }, meta) : null),
+            selectedOption ? h('span', { className: 'dsm-fu-option-check', 'aria-hidden': 'true' }, '✓') : null)
+        })))
+      }
+      return h(React.Fragment, null, ...parts)
+    }
+
+    const renderIdLookup = () => {
+      const lookup = currentLookup
+      const nodes = [
+        h('label', { key: 'label', htmlFor: idInputId, className: 'dsm-label' }, t('followups.idLabel')),
+        h('input', {
+          key: 'input',
+          id: idInputId,
+          ref: idInputRef,
+          className: 'dsm-input dsm-fu-input',
+          type: 'text',
+          value: idQuery,
+          placeholder: t('followups.idPlaceholder'),
+          autoComplete: 'off',
+          spellCheck: false,
+          disabled: submitting,
+          onChange: (event) => {
+            const value = event.target.value
+            setIdQuery(value)
+            runIdLookup(value)
+          },
+          onKeyDown: (event) => {
+            if (event.key !== 'Enter') return
+            event.preventDefault()
+            const trimmed = idQuery.trim()
+            if (lookup.status === 'valid') selectPreview(lookup)
+            else if (lookup.status === 'error' || lookup.status === 'invalid') runIdLookup(trimmed)
+          },
+        }),
+      ]
+      if (lookup.status === 'idle') {
+        nodes.push(h('p', { key: 'hint', className: 'dsm-fu-hint' }, t('followups.idEmptyHint')))
+      } else if (lookup.status === 'loading') {
+        nodes.push(h('div', { key: 'loading', className: 'dsm-fu-state' },
+          h('span', { className: 'dsm-spinner dsm-spinner-dark', 'aria-hidden': 'true' }),
+          h('span', null, t('followups.idLoading'))))
+      } else if (lookup.status === 'invalid' || lookup.status === 'error') {
+        nodes.push(h('div', { key: 'error', className: 'dsm-fu-state dsm-fu-state-error', role: 'alert' },
+          h('span', null, t(lookup.errorKey ?? 'followups.sourceError.generic')),
+          lookup.status === 'error'
+            ? h(React.Fragment, null,
+              h('span', { 'aria-hidden': 'true' }, ' · '),
+              h('button', {
+                type: 'button',
+                className: 'dsm-link',
+                disabled: submitting,
+                onClick: () => runIdLookup(idQuery),
+              }, t('followups.retryLoad')))
+            : null))
+      } else if (lookup.status === 'valid' && lookup.row !== null) {
+        const row = lookup.row
+        const metaParts = [sourceWorkspaceLine(t, row, sourceData.workspaces)]
+        const shortId = typeof row.shortId === 'string' && row.shortId.length > 0 ? row.shortId : String(row.id).slice(0, 8)
+        metaParts.push(shortId)
+        nodes.push(h('div', { key: 'preview', className: 'dsm-fu-preview-card' },
+          h('div', { className: 'dsm-fu-preview-main' },
+            h('div', { className: 'dsm-fu-option-title' },
+              sourceTitleOf(t, row),
+              row.blank === true ? h('span', { className: 'dsm-fu-badge' }, t('followups.blankSession')) : null),
+            h('div', { className: 'dsm-fu-option-meta' }, metaParts.filter(Boolean).join(' · ')),
+            h('p', { className: 'dsm-fu-timing' }, t(timingHintKey(lookup.timing)))),
+          h('button', {
+            type: 'button',
+            className: 'dsm-fu-action dsm-fu-action-use',
+            disabled: submitting,
+            onClick: () => selectPreview(lookup),
+          }, t('followups.idUse'))))
+      }
+      return h(React.Fragment, null, ...nodes)
+    }
+
+    const renderPicker = () => {
+      const latestSelected = pickerMode === 'latest'
+      return h('div', {
+        ref: pickerRef,
+        className: 'dsm-fu-picker',
+        role: 'group',
+        'aria-label': t('followups.pickerLabel'),
+        tabIndex: -1,
+        onKeyDown: onPickerKeyDown,
+      },
+        h('div', { className: 'dsm-fu-tabs', role: 'tablist', 'aria-label': t('followups.pickerLabel') },
+          h('button', {
+            id: tabLatestId,
+            type: 'button',
+            role: 'tab',
+            'aria-selected': latestSelected ? 'true' : 'false',
+            'aria-controls': tabPanelId,
+            tabIndex: 0,
+            className: 'dsm-fu-tab' + (latestSelected ? ' dsm-fu-tab-on' : ''),
+            disabled: submitting,
+            onClick: () => changeMode('latest'),
+          }, t('followups.tabLatest')),
+          h('button', {
+            id: tabIdId,
+            type: 'button',
+            role: 'tab',
+            'aria-selected': latestSelected ? 'false' : 'true',
+            'aria-controls': tabPanelId,
+            tabIndex: 0,
+            className: 'dsm-fu-tab' + (!latestSelected ? ' dsm-fu-tab-on' : ''),
+            disabled: submitting,
+            onClick: () => changeMode('id'),
+          }, t('followups.tabId'))),
+        h('div', {
+          id: tabPanelId,
+          role: 'tabpanel',
+          'aria-labelledby': latestSelected ? tabLatestId : tabIdId,
+          className: latestSelected ? 'dsm-fu-tabpanel' : 'dsm-fu-tabpanel dsm-fu-idpanel',
+        }, latestSelected ? renderLatest() : renderIdLookup()))
+    }
+
+    const renderSourceArea = () => {
+      if (initializing) {
+        return h('div', { className: 'dsm-fu-sourcecard dsm-fu-sourcecard-loading', role: 'status' },
+          h('span', { className: 'dsm-spinner dsm-spinner-dark', 'aria-hidden': 'true' }),
+          h('span', null, t('followups.checkingCurrent')))
+      }
+      if (pickerOpen) return renderPicker()
+      if (selected === null) {
+        return h('div', { className: 'dsm-fu-sourcecard' },
+          h('div', { className: 'dsm-fu-sourcecard-main' },
+            h('div', { className: 'dsm-fu-source-title' }, t('followups.needSource'))),
+          h('button', {
+            type: 'button',
+            ref: chooseButtonRef,
+            className: 'dsm-link dsm-fu-change',
+            disabled: submitting,
+            onClick: openPicker,
+          }, t('followups.chooseSession')))
+      }
+      const wsInfo = workspaceInfoForRow(selected, sourceData.workspaces)
+      const workspaceLine = wsInfo.title.length > 0 ? wsInfo.title : t('followups.ungrouped')
+      return h('div', { className: 'dsm-fu-sourcecard' },
+        h('div', { className: 'dsm-fu-sourcecard-main' },
+          h('div', { className: 'dsm-fu-source-title' },
+            sourceTitleOf(t, selected),
+            selected.blank === true ? h('span', { className: 'dsm-fu-badge' }, t('followups.blankSession')) : null),
+          h('div', { className: 'dsm-fu-source-ws' },
+            h('span', null, workspaceLine),
+            wsInfo.path.length > 0 && wsInfo.path !== wsInfo.title
+              ? h('span', { className: 'dsm-fu-source-path', title: wsInfo.path }, ' · ' + wsInfo.path)
+              : null)),
+        h('button', {
+          type: 'button',
+          ref: changeButtonRef,
+          className: 'dsm-link dsm-fu-change',
+          disabled: submitting,
+          onClick: openPicker,
+        }, t('followups.change')))
+    }
+
+    const chips = []
+    for (const image of images) {
+      chips.push(h(AttachmentChip, {
+        key: 'image-' + image.localId,
+        t,
+        name: image.name,
+        bytes: image.bytes,
+        image: true,
+        src: image.preview,
+        onRemove: () => removeImage(image.localId),
+      }))
+    }
+    for (const file of files) {
+      chips.push(h(AttachmentChip, {
+        key: 'file-' + file.fileId,
+        t,
+        name: file.name,
+        bytes: file.bytes,
+        image: false,
+        warning: file.expired === true ? t('followups.attachmentExpiredChip') : undefined,
+        onRemove: () => removeFile(file.fileId),
+      }))
+    }
+    for (const item of uploads) {
+      chips.push(h(UploadChip, {
+        key: item.localId,
+        t,
+        item,
+        onRemove: () => removeUpload(item.localId),
+        onRetry: () => retryUpload(item),
+      }))
+    }
+
+    const destPath = destWorkspace === null
+      ? ''
+      : (typeof destWorkspace.path === 'string' ? destWorkspace.path.trim() : '')
+    const timingLine = selected === null ? null : t(timingHintKey(selectedTiming))
+
+    return ReactDOM.createPortal(
+      h('div', {
+        className: 'dsm-backdrop',
+        onMouseDown: (event) => {
+          if (event.target === event.currentTarget) requestClose()
+        },
+      },
+        h('div', {
+          className: 'dsm-dialog dsm-fu-dialog' + (dropping ? ' dsm-fu-drop' : ''),
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-labelledby': titleId,
+          tabIndex: -1,
+          ref: panelRef,
+          onKeyDown,
+          onDragOver: (event) => {
+            if (submittingRef.current || !eventHasFiles(event)) return
+            event.preventDefault()
+            if (event.dataTransfer) {
+              try {
+                event.dataTransfer.dropEffect = 'copy'
+              } catch {
+                // read-only in some browsers
+              }
+            }
+            if (!dropping) setDropping(true)
+          },
+          onDragLeave: () => {
+            if (dropping) setDropping(false)
+          },
+          onDrop: (event) => {
+            if (!eventHasFiles(event)) return
+            event.preventDefault()
+            setDropping(false)
+            if (submittingRef.current) return
+            const dropped = [...(event.dataTransfer?.files ?? [])]
+            if (dropped.length > 0) void acceptFiles(dropped)
+          },
+          onPaste: (event) => {
+            const pasted = [...(event.clipboardData?.files ?? [])]
+            if (pasted.length === 0 || submittingRef.current) return
+            event.preventDefault()
+            void acceptFiles(pasted)
+          },
+        },
+          h('header', { className: 'dsm-dialog-head' },
+            h('h2', { id: titleId, className: 'dsm-dialog-title' }, t('followups.dialogTitle')),
+            h('button', {
+              type: 'button',
+              className: 'dsm-icon-btn',
+              'aria-label': t('dialog.close'),
+              title: t('dialog.close'),
+              disabled: submitting,
+              onClick: requestClose,
+            }, h(CloseIcon))),
+          h('div', { className: 'dsm-fu-body' },
+            h('div', { className: 'dsm-fu-field' },
+              h('div', { className: 'dsm-fu-labelrow' },
+                h('span', { className: 'dsm-label' }, t('followups.sourceLabel'))),
+              renderSourceArea(),
+              submitState.sourceProblem !== null && !initializing
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.sourceProblem))
+                : null),
+            h('div', { className: 'dsm-fu-field' },
+              h('div', { className: 'dsm-fu-labelrow' },
+                h('label', { htmlFor: messageId, className: 'dsm-label' }, t('followups.messageLabel')),
+                h('button', {
+                  type: 'button',
+                  className: 'dsm-btn-ghost dsm-fu-attach-btn',
+                  disabled: submitting,
+                  onClick: () => {
+                    const node = fileInputRef.current
+                    if (node !== null && node !== undefined && typeof node.click === 'function') node.click()
+                  },
+                }, h(PaperclipGlyph), h('span', null, t('followups.attach'))),
+                h('input', {
+                  ref: fileInputRef,
+                  type: 'file',
+                  multiple: true,
+                  className: 'dsm-file-input',
+                  tabIndex: -1,
+                  'aria-hidden': 'true',
+                  disabled: submitting,
+                  onChange: (event) => {
+                    const input = event.target
+                    const picked = [...(input.files ?? [])]
+                    try {
+                      input.value = ''
+                    } catch {
+                      // some test doubles are read-only
+                    }
+                    if (picked.length > 0) void acceptFiles(picked)
+                  },
+                })),
+              h('textarea', {
+                id: messageId,
+                ref: textRef,
+                rows: 3,
+                className: 'dsm-textarea dsm-fu-textarea',
+                value: text,
+                placeholder: t('followups.messagePlaceholder'),
+                disabled: submitting,
+                onChange: (event) => {
+                  setText(event.target.value)
+                  invalidateDraftId()
+                  setFailure(null)
+                },
+              }),
+              chips.length > 0
+                ? h('div', { className: 'dsm-attach-list dsm-fu-chips' }, ...chips)
+                : null,
+              imageLimitHit
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t('editor.imageLimit'))
+                : null,
+              submitState.uploadProblem !== null
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.uploadProblem))
+                : null,
+              submitState.contentProblem !== null
+                ? h('p', { className: 'dsm-fu-hint' }, t(submitState.contentProblem))
+                : null,
+              h('p', { className: 'dsm-fu-hint' }, t('followups.historyNotCopied'))),
+            h('div', { className: 'dsm-fu-field' },
+              h('label', { htmlFor: destSelectId, className: 'dsm-label' }, t('followups.destLabel')),
+              h('select', {
+                id: destSelectId,
+                className: 'dsm-input dsm-select dsm-fu-select',
+                value: submitState.destWorkspaceId ?? '',
+                disabled: submitting,
+                onChange: (event) => {
+                  const value = event.target.value
+                  setDestOverride(value.length === 0 ? null : value)
+                  invalidateDraftId()
+                  setFailure(null)
+                },
+              },
+                h('option', { value: '' }, t('followups.destPlaceholder')),
+                ...sourceData.workspaces.map(workspace => h('option', {
+                  key: workspace.id,
+                  value: workspace.id,
+                }, workspaceOptionLabel(workspace, sourceData.workspaces)))),
+              destPath.length > 0
+                ? h('p', { className: 'dsm-fu-dest-path', title: destPath }, destPath)
+                : null,
+              submitState.destProblem !== null
+                ? h('p', { className: 'dsm-fu-hint dsm-fu-hint-warn' }, t(submitState.destProblem))
+                : null),
+            timingLine === null
+              ? null
+              : h('p', { className: 'dsm-fu-timing', role: 'status' }, timingLine),
+            failure !== null
+              ? h('p', { className: 'dsm-error dsm-fu-error', role: 'alert' }, followupErrorText(t, failure))
+              : null),
+          h('footer', { className: 'dsm-fu-foot' },
+            h('button', {
+              type: 'button',
+              className: 'dsm-btn-ghost',
+              disabled: submitting,
+              onClick: requestClose,
+            }, t('dialog.cancel')),
+            h('button', {
+              type: 'button',
+              className: 'dsm-btn dsm-btn-primary dsm-fu-submit',
+              disabled: !canSubmit,
+              'aria-busy': submitting ? 'true' : 'false',
+              onClick: submit,
+            },
+              submitting ? h('span', { className: 'dsm-spinner', 'aria-hidden': 'true' }) : null,
+              submitting ? t('followups.queuing') : t('followups.submit'))),
+          confirmDiscard
+            ? h(ConfirmDialog, {
+              t,
+              title: t('followups.discardTitle'),
+              body: t('followups.discardBody'),
+              confirmLabel: t('followups.discardYes'),
+              cancelLabel: t('followups.discardNo'),
+              busy: false,
+              onConfirm: () => {
+                setConfirmDiscard(false)
+                if (typeof onClose === 'function') onClose()
+              },
+              onCancel: () => setConfirmDiscard(false),
+            })
+            : null)),
+      document.body)
+  }
+
   // ---------------------------------------------------------------- styles
 
   function stylesheet() {
@@ -5073,10 +9139,25 @@ function createClientPlugin(require) {
   }
 
   const CSS = `
+:root{
+  --dsm-accent-bg:${ORANGE};
+  --dsm-accent-bg-hover:${ORANGE_HOVER};
+  --dsm-accent-fg:#FFFFFF;
+  --dsm-accent-text:#B93E0A;
+  --dsm-accent-soft:rgba(194,65,12,.10);
+  --dsm-accent-border:rgba(194,65,12,.38);
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --dsm-accent-text:#FDBA74;
+    --dsm-accent-soft:rgba(251,146,60,.16);
+    --dsm-accent-border:rgba(253,186,116,.42);
+  }
+}
 .dsm-btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border:none;border-radius:999px;
   font:inherit;font-size:12px;font-weight:600;line-height:1;cursor:pointer;white-space:nowrap;
-  background:${ORANGE};color:#fff;transition:background .15s ease,opacity .15s ease}
-.dsm-btn:hover:not([disabled]){background:${ORANGE_HOVER}}
+  background:var(--dsm-accent-bg,${ORANGE});color:var(--dsm-accent-fg,#fff);transition:background .15s ease,opacity .15s ease}
+.dsm-btn:hover:not([disabled]){background:var(--dsm-accent-bg-hover,${ORANGE_HOVER})}
 .dsm-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
 .dsm-btn[disabled]{opacity:.45;cursor:not-allowed}
 .dsm-btn-short{display:none}
@@ -5108,7 +9189,7 @@ function createClientPlugin(require) {
 .dsm-chip{height:26px;padding:0 10px;border-radius:999px;cursor:pointer;font:inherit;font-size:11.5px;
   border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-layer-2,#f4f4f5);
   color:var(--dsw-alias-label-primary,#18181b)}
-.dsm-chip:hover:not([disabled]){border-color:${ORANGE};color:${ORANGE_HOVER}}
+.dsm-chip:hover:not([disabled]){border-color:var(--dsm-accent-border,#C2410C);color:var(--dsm-accent-text,#B93E0A)}
 .dsm-fields{display:grid;grid-template-columns:1.6fr .8fr .8fr auto;gap:8px;align-items:end}
 .dsm-field{display:flex;flex-direction:column;gap:4px;min-width:0}
 .dsm-field-meridiem{flex-direction:row;align-items:center;gap:4px}
@@ -5120,7 +9201,7 @@ function createClientPlugin(require) {
 .dsm-seg{height:34px;min-width:38px;padding:0 8px;border-radius:8px;font:inherit;font-size:12px;font-weight:600;cursor:pointer;
   border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-base,#fff);
   color:var(--dsw-alias-label-secondary,#71717a)}
-.dsm-seg-on{border-color:${ORANGE};color:#fff;background:${ORANGE}}
+.dsm-seg-on{border-color:var(--dsm-accent-bg,${ORANGE});color:var(--dsm-accent-fg,#fff);background:var(--dsm-accent-bg,${ORANGE})}
 .dsm-seg-row{display:flex;gap:4px}
 .dsm-seg-wide{flex:1 1 0}
 .dsm-dest{display:flex;flex-direction:column;gap:4px;padding-top:4px;
@@ -5224,11 +9305,12 @@ function createClientPlugin(require) {
 .dsm-page-count{margin:0;font-size:13px;color:var(--dsw-alias-label-secondary,#71717a)}
 .dsm-page-tools{display:flex;align-items:center;align-self:center;gap:10px;margin-left:auto}
 .dsm-page-tools .dsm-scope{margin-left:0}
-.dsm-page-clear{height:26px;padding:0 12px;border-radius:999px;cursor:pointer;font:inherit;
-  font-size:11.5px;font-weight:650;border:1px solid ${ORANGE};background:${ORANGE};color:#fff;
+.dsm-page-clear{height:30px;padding:0 12px;border-radius:8px;cursor:pointer;font:inherit;
+  font-size:12px;font-weight:600;border:1px solid var(--dsw-alias-border-l1,#d4d4d8);background:transparent;
+  color:var(--dsw-alias-label-primary,#18181b);
   transition:background .15s ease,opacity .15s ease}
-.dsm-page-clear:hover:not([disabled]){background:${ORANGE_HOVER};border-color:${ORANGE_HOVER}}
-.dsm-page-clear:focus-visible{outline:2px solid ${ORANGE};outline-offset:2px}
+.dsm-page-clear:hover:not([disabled]){background:var(--dsw-alias-bg-layer-2,#f4f4f5)}
+.dsm-page-clear:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
 .dsm-page-clear:disabled{opacity:.55;cursor:default}
 .dsm-page-spacer{flex:1 1 auto}
 .dsm-page-notice{margin:0;font-size:12.5px;color:var(--dsw-alias-label-secondary,#52525b);
@@ -5272,8 +9354,8 @@ function createClientPlugin(require) {
 .dsm-card-attention .dsm-card-actions{opacity:1}
 .dsm-card-attention .dsm-action-text{display:inline}
 .dsm-card-auto-reason{margin:0;font-size:11.5px;line-height:1.4;color:var(--dsw-alias-state-warn-primary,#b45309);overflow-wrap:anywhere}
-.dsm-card-attention .dsm-auto-action{font-weight:600;color:${ORANGE_HOVER};background:rgba(249,115,22,.12)}
-.dsm-card-attention .dsm-auto-action:hover:not([disabled]){background:rgba(249,115,22,.20);color:${ORANGE_HOVER}}
+.dsm-card-attention .dsm-auto-action{font-weight:600;color:var(--dsm-accent-text,#B93E0A);background:rgba(249,115,22,.12)}
+.dsm-card-attention .dsm-auto-action:hover:not([disabled]){background:rgba(249,115,22,.20);color:var(--dsm-accent-text,#B93E0A)}
 .dsm-auto-off{color:var(--dsw-alias-label-secondary,#52525b)}
 .dsm-card-time{flex:none;font-size:13px;font-weight:600;font-variant-numeric:tabular-nums;padding-top:1px;
   color:var(--dsw-alias-label-primary,#18181b);white-space:nowrap}
@@ -5416,6 +9498,185 @@ function createClientPlugin(require) {
   .dsm-confirm-dialog,.dsm-confirm-backdrop{animation:none}
   .dsm-action{transition:none}
 }
+
+/* ---------------------------------------------------------------- follow-up sessions */
+.dsm-page-head{display:flex;flex-direction:column;align-items:stretch;gap:10px}
+.dsm-page-head-row{display:flex;align-items:center;justify-content:space-between;gap:10px 12px;flex-wrap:wrap;min-width:0}
+.dsm-page-heading{display:flex;align-items:baseline;gap:8px 10px;flex-wrap:wrap;min-width:0}
+.dsm-page-tools{display:flex;align-items:center;gap:8px 10px;flex-wrap:wrap;min-width:0;margin-left:auto}
+.dsm-page-tools .dsm-fu-new{height:32px;padding:0 14px;border-radius:8px;font-size:12.5px;flex:none}
+.dsm-page-tools .dsm-page-clear{flex:none}
+.dsm-fu-list-error{margin:0}
+.dsm-fu-hidden-notice{display:flex;align-items:center;gap:2px;flex-wrap:wrap}
+.dsm-fu-hidden-notice .dsm-link{font-size:12.5px;height:auto;min-height:24px;padding:0 4px}
+.dsm-fu-ready{display:flex;align-items:center;gap:6px 8px;flex-wrap:wrap;padding:8px 10px;border-radius:10px;
+  border:1px solid var(--dsm-accent-border,#C2410C);background:var(--dsm-accent-soft,rgba(194,65,12,.10));
+  color:var(--dsw-alias-label-primary,#18181b);font-size:12.5px;line-height:1.4}
+.dsm-fu-ready-open{font-size:12.5px;font-weight:650;min-height:26px;padding:0 6px}
+.dsm-fu-ready-dismiss{margin-left:auto;flex:none}
+.dsm-fu-sessionid{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;line-height:1.4;
+  color:var(--dsw-alias-label-secondary,#52525b);overflow-wrap:anywhere;user-select:all}
+.dsm-fu-section{gap:8px}
+.dsm-fu-card{display:flex;flex-direction:column;gap:7px;padding:12px 14px;border-radius:12px;
+  border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-layer-1,#fafafa);
+  color:var(--dsw-alias-label-primary,#18181b);min-width:0}
+.dsm-fu-card-failed{border-left:3px solid var(--dsw-alias-state-error-primary,#dc2626);padding-left:12px}
+.dsm-fu-card-recent{background:var(--dsw-alias-bg-base,#fff)}
+.dsm-fu-route{margin:0;font-size:13px;line-height:1.5;color:var(--dsw-alias-label-secondary,#52525b);
+  min-width:0;overflow-wrap:anywhere}
+.dsm-fu-source-btn{display:inline;padding:1px 2px;margin:0 -2px;border:none;border-radius:4px;background:transparent;
+  font:inherit;font-weight:650;color:var(--dsm-accent-text,#B93E0A);cursor:pointer;text-align:left;
+  text-decoration:underline;text-decoration-style:dotted;text-underline-offset:2px;overflow-wrap:anywhere;line-height:inherit}
+.dsm-fu-source-btn:hover:not([disabled]){text-decoration-style:solid}
+.dsm-fu-source-btn:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-source-btn[disabled]{opacity:.55;cursor:default}
+.dsm-fu-source-name{font-weight:650;color:var(--dsw-alias-label-primary,#18181b);overflow-wrap:anywhere}
+.dsm-fu-dest{font-weight:650;color:var(--dsw-alias-label-primary,#18181b);overflow-wrap:anywhere}
+.dsm-fu-preview{margin:0;font-size:13.5px;line-height:1.45;color:var(--dsw-alias-label-primary,#18181b);
+  white-space:pre-wrap;overflow-wrap:anywhere;overflow:hidden;display:-webkit-box;
+  -webkit-line-clamp:2;-webkit-box-orient:vertical}
+.dsm-fu-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;margin:0;font-size:11.5px;
+  color:var(--dsw-alias-label-secondary,#52525b)}
+.dsm-fu-attach-count{display:inline-flex;align-items:center;gap:4px;min-width:0}
+.dsm-fu-foot{display:flex;align-items:flex-start;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;min-width:0}
+.dsm-fu-status{margin:0;flex:1 1 170px;min-width:0;font-size:12px;line-height:1.45;
+  color:var(--dsw-alias-label-secondary,#52525b);overflow-wrap:anywhere}
+.dsm-fu-status-attention{color:var(--dsw-alias-state-warn-primary,#b45309);font-weight:600}
+.dsm-fu-status-warn{color:var(--dsw-alias-state-warn-primary,#b45309)}
+.dsm-fu-status-error{color:var(--dsw-alias-state-error-primary,#dc2626);font-weight:600}
+.dsm-fu-status-done{color:#15803d;font-weight:600}
+.dsm-fu-status-muted{color:var(--dsw-alias-label-secondary,#52525b)}
+.dsm-fu-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;flex:0 1 auto;min-width:0}
+.dsm-fu-action{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:28px;padding:3px 10px;
+  border-radius:7px;border:1px solid var(--dsw-alias-border-l1,#d4d4d8);background:var(--dsw-alias-bg-base,#fff);
+  color:var(--dsw-alias-label-primary,#18181b);font:inherit;font-size:12px;font-weight:550;line-height:1.25;
+  cursor:pointer;white-space:normal;text-align:center}
+.dsm-fu-action:hover:not([disabled]){background:var(--dsw-alias-bg-layer-2,#f4f4f5)}
+.dsm-fu-action:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-action[disabled]{opacity:.5;cursor:not-allowed}
+.dsm-fu-action-danger{color:var(--dsw-alias-state-error-primary,#dc2626);border-color:rgba(220,38,38,.35)}
+.dsm-fu-action-open{border-color:var(--dsm-accent-border,#C2410C);color:var(--dsm-accent-text,#B93E0A);font-weight:650}
+.dsm-fu-inline-confirm{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px}
+.dsm-fu-confirm-text{font-size:12px;line-height:1.4;color:var(--dsw-alias-label-secondary,#52525b)}
+.dsm-fu-recent-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.dsm-fu-open-latest{font-size:12px;font-weight:600;min-height:26px;padding:0 6px}
+.dsm-link:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+
+.dsm-fu-dialog{width:min(460px,100%);gap:12px;padding:16px;max-height:min(92vh,calc(100dvh - 32px));overflow:hidden}
+.dsm-fu-dialog .dsm-dialog-head{flex:none}
+.dsm-fu-body{display:flex;flex-direction:column;gap:12px;min-height:0;overflow-y:auto;overscroll-behavior:contain;
+  padding:2px;margin:-2px}
+.dsm-fu-field{display:flex;flex-direction:column;gap:6px;min-width:0}
+.dsm-fu-labelrow{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;flex-wrap:wrap}
+.dsm-fu-labelrow .dsm-label{font-size:12px}
+.dsm-fu-sourcecard{display:flex;align-items:center;gap:10px;min-width:0;padding:10px;border-radius:10px;
+  border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-layer-1,#fafafa)}
+.dsm-fu-sourcecard-loading{justify-content:flex-start;color:var(--dsw-alias-label-secondary,#52525b);font-size:12.5px}
+.dsm-fu-sourcecard-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:3px}
+.dsm-fu-source-title{font-size:13px;font-weight:650;line-height:1.4;color:var(--dsw-alias-label-primary,#18181b);
+  overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.dsm-fu-source-ws{display:flex;flex-wrap:wrap;gap:0;font-size:11.5px;line-height:1.4;
+  color:var(--dsw-alias-label-secondary,#52525b);min-width:0}
+.dsm-fu-source-path{overflow-wrap:anywhere;min-width:0}
+.dsm-fu-badge{display:inline-block;margin-left:6px;padding:0 6px;border-radius:999px;font-size:10.5px;font-weight:600;
+  line-height:1.6;color:var(--dsw-alias-label-secondary,#52525b);
+  background:var(--dsw-alias-bg-layer-2,#f4f4f5);border:1px solid var(--dsw-alias-border-l1,#e4e4e7);white-space:nowrap}
+.dsm-fu-change{flex:none;font-size:12px;font-weight:600;min-height:28px;padding:0 6px;color:var(--dsm-accent-text,#B93E0A)}
+.dsm-fu-choose{flex:none;font-size:12px;font-weight:600;min-height:28px;padding:0 8px;
+  border:1px solid var(--dsm-accent-border,#C2410C);border-radius:7px;background:transparent;
+  color:var(--dsm-accent-text,#B93E0A);cursor:pointer;font-family:inherit}
+.dsm-fu-choose:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-picker{display:flex;flex-direction:column;gap:8px;min-width:0;padding:10px;border-radius:10px;
+  border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-layer-1,#fafafa)}
+.dsm-fu-picker:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-tabs{display:flex;gap:3px;padding:2px;border-radius:9px;background:var(--dsw-alias-bg-layer-2,#f4f4f5);
+  border:1px solid var(--dsw-alias-border-l1,#e4e4e7)}
+.dsm-fu-tab{flex:1 1 0;min-width:0;min-height:30px;padding:4px 8px;border:none;border-radius:7px;background:transparent;
+  color:var(--dsw-alias-label-secondary,#52525b);font:inherit;font-size:12px;font-weight:600;line-height:1.25;
+  cursor:pointer;white-space:normal}
+.dsm-fu-tab:hover:not([disabled]){color:var(--dsw-alias-label-primary,#18181b)}
+.dsm-fu-tab:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-tab-on{background:var(--dsw-alias-bg-base,#fff);color:var(--dsw-alias-label-primary,#18181b);
+  box-shadow:0 1px 2px rgba(9,9,11,.12)}
+.dsm-fu-tab[disabled]{opacity:.55;cursor:not-allowed}
+.dsm-fu-tabpanel{display:flex;flex-direction:column;gap:6px;min-width:0}
+.dsm-fu-filter{height:32px;font-size:12.5px}
+.dsm-fu-listbox{display:flex;flex-direction:column;gap:2px;max-height:240px;overflow-y:auto;overscroll-behavior:contain;
+  border-radius:8px;outline:none}
+.dsm-fu-listbox:focus-visible{outline:2px solid var(--dsw-alias-brand-primary,#3b82f6);outline-offset:2px}
+.dsm-fu-option{display:flex;align-items:flex-start;gap:8px;min-height:40px;padding:7px 8px;border-radius:8px;
+  border:1px solid transparent;border-left:2px solid transparent;cursor:pointer;min-width:0;text-align:left}
+.dsm-fu-option:hover{background:var(--dsw-alias-bg-layer-2,#f4f4f5)}
+.dsm-fu-option-active{background:var(--dsw-alias-bg-layer-2,#f4f4f5);
+  border-left-color:var(--dsm-accent-text,#B93E0A)}
+.dsm-fu-option-selected{border-color:var(--dsm-accent-border,#C2410C)}
+.dsm-fu-option-main{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}
+.dsm-fu-option-title{font-size:12.5px;font-weight:600;line-height:1.35;color:var(--dsw-alias-label-primary,#18181b);
+  overflow-wrap:anywhere;min-width:0}
+.dsm-fu-option-meta{font-size:11px;line-height:1.4;color:var(--dsw-alias-label-secondary,#52525b);overflow-wrap:anywhere}
+.dsm-fu-option-check{flex:none;font-size:12px;font-weight:700;color:var(--dsm-accent-text,#B93E0A);line-height:1.4}
+.dsm-fu-state{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:0;padding:8px 2px;font-size:12px;
+  line-height:1.45;color:var(--dsw-alias-label-secondary,#52525b)}
+.dsm-fu-state-error{color:var(--dsw-alias-state-error-primary,#dc2626)}
+.dsm-fu-preview-card{display:flex;flex-direction:column;gap:8px;padding:10px;border-radius:10px;
+  border:1px solid var(--dsw-alias-border-l1,#e4e4e7);background:var(--dsw-alias-bg-base,#fff);min-width:0}
+.dsm-fu-preview-main{display:flex;flex-direction:column;gap:3px;min-width:0}
+.dsm-fu-action-use{align-self:flex-start}
+.dsm-fu-attach-btn{display:inline-flex;align-items:center;gap:5px;height:28px;min-height:28px;padding:0 9px;
+  font-size:11.5px;font-weight:600;flex:none}
+.dsm-fu-textarea{min-height:80px;max-height:200px;resize:none;overflow-y:auto;line-height:1.45;padding:10px;font-size:13px}
+.dsm-fu-chips{margin-top:0}
+.dsm-fu-hint{margin:0;font-size:11.5px;line-height:1.45;color:var(--dsw-alias-label-secondary,#52525b);overflow-wrap:anywhere}
+.dsm-fu-hint-warn{color:var(--dsw-alias-state-warn-primary,#b45309)}
+.dsm-fu-dest-path{margin:0;font-size:11px;line-height:1.4;color:var(--dsw-alias-label-secondary,#52525b);
+  overflow-wrap:anywhere}
+.dsm-fu-timing{margin:0;font-size:12px;line-height:1.45;color:var(--dsw-alias-label-secondary,#52525b);
+  overflow-wrap:anywhere}
+.dsm-fu-error{margin:0}
+.dsm-fu-drop{outline:2px dashed var(--dsm-accent-text,#B93E0A);outline-offset:-6px}
+.dsm-fu-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:10px;flex:none;
+  border-top:1px solid var(--dsw-alias-border-l1,#f0f0f1)}
+.dsm-fu-foot .dsm-btn,.dsm-fu-foot .dsm-btn-ghost{white-space:normal;text-align:center}
+.dsm-fu-submit{min-width:132px;justify-content:center}
+@media (prefers-color-scheme:dark){
+  .dsm-fu-status-done{color:#86EFAC}
+}
+@media (pointer:coarse){
+  .dsm-fu-action,.dsm-fu-change,.dsm-fu-choose,.dsm-fu-open-latest,.dsm-fu-viewall,.dsm-fu-ready-open{min-height:44px}
+  .dsm-fu-tab{min-height:44px}
+  .dsm-fu-option{min-height:48px}
+  .dsm-fu-attach-btn{min-height:44px;padding:0 12px}
+}
+@media (max-width:640px){
+  .dsm-page-tools{width:100%;margin-left:0}
+  .dsm-page-tools .dsm-fu-new{flex:1 1 100%;min-height:44px;justify-content:center;font-size:14px}
+  .dsm-page-clear,.dsm-scope-btn,.dsm-fu-action,.dsm-fu-change,.dsm-fu-choose,.dsm-fu-open-latest{min-height:44px}
+  .dsm-fu-foot{flex-direction:column;align-items:stretch}
+  .dsm-fu-status{flex:1 1 100%}
+  .dsm-fu-actions{width:100%;justify-content:flex-start}
+  .dsm-fu-ready-open,.dsm-fu-hidden-notice .dsm-link{min-height:44px;font-size:13px}
+  .dsm-fu-source-btn{display:inline-flex;align-items:center;min-height:44px;margin:-8px -2px;padding:8px 2px}
+  .dsm-fu-dialog{width:100%;max-height:92vh;max-height:92dvh;height:auto;padding:0;gap:0;border-radius:18px 18px 0 0;border-bottom:none}
+  .dsm-fu-dialog .dsm-dialog-head{padding:16px 16px 0}
+  .dsm-fu-dialog .dsm-dialog-title{font-size:16px}
+  .dsm-fu-dialog .dsm-icon-btn{min-width:44px;height:44px}
+  .dsm-fu-body{padding:12px 16px 16px;margin:0;overflow-y:auto;flex:1 1 auto;min-height:0}
+  .dsm-fu-dialog .dsm-fu-foot{padding:12px 16px max(12px,env(safe-area-inset-bottom));flex-direction:row;
+    flex-wrap:wrap;margin:0}
+  .dsm-fu-dialog .dsm-fu-foot .dsm-btn-ghost,.dsm-fu-dialog .dsm-fu-foot .dsm-btn{flex:1 1 120px;min-height:44px;justify-content:center}
+  .dsm-fu-dialog .dsm-input,.dsm-fu-dialog .dsm-select,.dsm-fu-dialog .dsm-textarea,.dsm-fu-dialog .dsm-fu-filter{font-size:16px}
+  .dsm-fu-dialog .dsm-input,.dsm-fu-dialog .dsm-select{height:44px;min-height:44px}
+  .dsm-fu-textarea{min-height:88px}
+  .dsm-fu-tab{min-height:44px;font-size:13px}
+  .dsm-fu-option{min-height:48px;padding:8px}
+  .dsm-fu-attach-btn{min-height:44px;padding:0 12px}
+  .dsm-fu-dialog .dsm-attach-remove{min-width:44px;height:44px}
+  .dsm-fu-sourcecard{padding:8px 10px}
+  .dsm-fu-picker{padding:8px}
+}
+@media (prefers-reduced-motion:reduce){
+  .dsm-fu-action,.dsm-fu-option,.dsm-fu-tab,.dsm-page-clear,.dsm-fu-source-btn{transition:none}
+}
 `
 
   // ---------------------------------------------------------------- apply
@@ -5474,8 +9735,21 @@ function createClientPlugin(require) {
 
     ctx.inject(['layout'], (scope) => {
       services.layout = scope.layout
+      bumpServices()
       return () => {
         services.layout = undefined
+        bumpServices()
+      }
+    })
+
+    // Optional workspace navigation: manual Open and guarded auto-open use it
+    // when present; otherwise the UI offers Copy session ID instead.
+    ctx.inject(['uiWorkspace'], (scope) => {
+      services.uiWorkspace = scope.uiWorkspace
+      bumpServices()
+      return () => {
+        services.uiWorkspace = undefined
+        bumpServices()
       }
     })
 
@@ -5528,9 +9802,70 @@ function createClientPlugin(require) {
     __internals: {
       panelId: PANEL_ID,
       ScheduledPage,
+      FollowupDialog,
+      FollowupCard,
       // The tab's shared store, so a test can render the page with the rows and
       // finished count a live /list-all answer would have left behind. Test-only.
       allState,
+      followupState,
+      loadFollowups,
+      refreshFollowupsNow,
+      setFollowupScope,
+      upsertFollowup,
+      removeFollowup,
+      subscribeFollowups,
+      setFollowupWatcher,
+      followupListUrl,
+      followupSourcesUrl,
+      followupActionUrl,
+      followupErrors: FOLLOWUP_ERROR_KEYS,
+      followupFailures: FOLLOWUP_FAILURE_KEYS,
+      followupTiming: FOLLOWUP_TIMING_KEYS,
+      followupWaiting: FOLLOWUP_WAITING_KEYS,
+      followupWaitingPriority: FOLLOWUP_WAITING_PRIORITY,
+      normalizeTiming,
+      timingHintKey,
+      followupErrorText,
+      sourceLookupErrorKey,
+      safeBoundError,
+      normalizeSourceRow,
+      sourceTitleOf,
+      followupSourceTitle,
+      followupDestinationTitle,
+      sortSourceRows,
+      latestSourceRows,
+      searchSourceRows,
+      sourceListModel,
+      sourceMatchesQuery,
+      findWorkspaceById,
+      workspaceDisplayOf,
+      workspaceTitleIsDuplicate,
+      workspaceOptionLabel,
+      workspaceInfoForRow,
+      sourceWorkspaceLine,
+      relativeTimeText,
+      sourceDuplicateTitles,
+      sourceNeedsShortId,
+      attachmentNamesOf,
+      followupAttachmentCount,
+      followupPreview,
+      pickWaitingReason,
+      followupView,
+      followupStatusText,
+      reviewTargetId,
+      countFollowupPending,
+      countFollowupClearable,
+      followupInScope,
+      filterFollowupsByScope,
+      followupSubmitState,
+      followupCreatePayload,
+      mintDraftId,
+      pickPreselectedSession,
+      autoOpenDecision,
+      clearHistoryNotice,
+      copyTextToClipboard,
+      layoutActivePanelId,
+      isEditableElement,
       EditorSheet,
       ScheduleDialog,
       ConfirmDialog,

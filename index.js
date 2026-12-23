@@ -651,25 +651,36 @@ class Scheduler {
   }
 
   /**
-   * The workspaces this build can name.
-   *
-   * The registry is optional: a profile without it answers an empty list rather
-   * than failing a route the tab uses on every open.
-   * @returns the workspace list, empty when unavailable.
+   * The workspaces this build can name, with availability kept separate from an
+   * empty registry. `/targets` uses the flag so the browser can say it could not
+   * check instead of claiming the current conversation has no workspace.
+   * @returns `{ available, workspaces, reason? }`.
    */
-  async workspaces() {
+  async workspaceListing() {
     try {
       // `ctx.get` is the optional-service accessor: reading an undeclared service as a
       // property throws in cordis, and DSH's own schedule runtime reads the same
       // registry this way (dsh-schedule/src/index.ts:653).
       const registry = this.ctx.get('workspaceRegistry')
-      if (registry === undefined || registry === null || typeof registry.list !== 'function') return []
+      if (registry === undefined || registry === null || typeof registry.list !== 'function') {
+        return { available: false, workspaces: [], reason: 'missing' }
+      }
       const listed = await registry.list()
-      return Array.isArray(listed) ? listed : []
+      if (!Array.isArray(listed)) return { available: false, workspaces: [], reason: 'invalid-list' }
+      return { available: true, workspaces: listed }
     } catch (error) {
       this.ctx.logger?.warn?.('dsh-scheduled-message: reading workspaces failed: ' + messageOf(error))
-      return []
+      return { available: false, workspaces: [], reason: 'list-failed' }
     }
+  }
+
+  /**
+   * The workspaces this build can name, for labels, scopes and best-effort
+   * validation. An unavailable registry still reads as an empty list here.
+   * @returns the workspace list, empty when unavailable.
+   */
+  async workspaces() {
+    return (await this.workspaceListing()).workspaces
   }
 
   /**
@@ -1617,39 +1628,139 @@ async function handleThumb(scheduler, request) {
   }
 }
 
+/** One session row in a `/targets` workspace, joined with its summary when present. */
+function targetSessionRow(sessionId, summaries) {
+  const summary = summaries?.get(sessionId)
+  const title = typeof summary?.title === 'string' && summary.title.length > 0 ? summary.title : undefined
+  return {
+    id: sessionId,
+    label: title ?? shortId(sessionId),
+    ...(title === undefined ? {} : { title }),
+    ...(Number.isFinite(summary?.updatedAt) ? { updatedAt: summary.updatedAt } : {}),
+    ...(typeof summary?.blank === 'boolean' ? { blank: summary.blank } : {}),
+    ...(typeof summary?.running === 'boolean' ? { running: summary.running } : {}),
+  }
+}
+
+/** Newest first; sessions without an activity instant keep their relative order at the end. */
+function sortTargetSessions(sessions) {
+  sessions.sort((left, right) => {
+    const leftMs = Number.isFinite(left.updatedAt) ? left.updatedAt : -1
+    const rightMs = Number.isFinite(right.updatedAt) ? right.updatedAt : -1
+    return rightMs - leftMs
+  })
+}
+
+/** Path spelling used only to compare a verified header cwd with registry paths. */
+function comparableWorkspacePath(value) {
+  if (typeof value !== 'string') return null
+  let text = value.trim().replace(/\\/g, '/')
+  if (text.length === 0) return null
+  while (text.length > 1 && text.endsWith('/')) text = text.slice(0, -1)
+  return process.platform === 'win32' ? text.toLowerCase() : text
+}
+
+/**
+ * Read one real session header without mutating workspace membership.
+ *
+ * Live sessions are checked first so a just-created conversation resolves even
+ * when the registry's startup/live path index momentarily omitted it. Stored
+ * snapshots are the fallback for closed conversations. Only a successful full
+ * persistence listing may prove that an absent conversation is unknown.
+ * @param scheduler - owning store.
+ * @param sessionId - conversation to verify.
+ * @returns `{ status: 'found', header }`, `{ status: 'missing' }`, or unavailable.
+ */
+async function targetSessionHeader(scheduler, sessionId) {
+  let exhaustive = false
+  try {
+    const sessions = scheduler.ctx.get('sessions')
+    if (sessions !== undefined && sessions !== null && typeof sessions.get === 'function') {
+      try {
+        const session = sessions.get(sessionId)
+        if (isRecord(session?.header) && session.header.id === sessionId) {
+          return { status: 'found', header: session.header }
+        }
+      } catch (error) {
+        scheduler.ctx.logger?.warn?.('dsh-scheduled-message: reading a live session header failed: ' + messageOf(error))
+      }
+    }
+  } catch (error) {
+    scheduler.ctx.logger?.warn?.('dsh-scheduled-message: reading the sessions service failed: ' + messageOf(error))
+  }
+  try {
+    const persistence = scheduler.ctx.get('sessionPersistence')
+    if (persistence !== undefined && persistence !== null && typeof persistence.list === 'function') {
+      try {
+        const snapshots = await persistence.list()
+        if (Array.isArray(snapshots)) {
+          exhaustive = true
+          for (const snapshot of snapshots) {
+            if (isRecord(snapshot?.header) && snapshot.header.id === sessionId) {
+              return { status: 'found', header: snapshot.header }
+            }
+          }
+        }
+      } catch (error) {
+        scheduler.ctx.logger?.warn?.('dsh-scheduled-message: reading stored session headers failed: ' + messageOf(error))
+      }
+    }
+  } catch (error) {
+    scheduler.ctx.logger?.warn?.('dsh-scheduled-message: reading the session persistence service failed: ' + messageOf(error))
+  }
+  if (exhaustive) return { status: 'missing' }
+  return { status: 'unavailable' }
+}
+
+/**
+ * Add one verified-missing session to the workspace its header cwd names.
+ *
+ * Unknown, archived and ambiguous cases never fabricate or move membership.
+ * The returned code is additive resolution metadata for the browser.
+ */
+async function resolveMissingTargetSession(scheduler, sessionId, archived, items, summaries) {
+  if (archived.includes(sessionId)) return 'archived'
+  const lookup = await targetSessionHeader(scheduler, sessionId)
+  if (lookup.status === 'unavailable') return 'unavailable'
+  if (lookup.status !== 'found') return 'not-found'
+  const cwd = comparableWorkspacePath(lookup.header?.cwd)
+  if (cwd === null) return 'not-found'
+  const matches = items.filter(item => comparableWorkspacePath(item.path) === cwd)
+  if (matches.length === 0) return 'not-found'
+  if (matches.length > 1) return 'ambiguous'
+  const workspace = matches[0]
+  if (workspace.sessions.some(session => session.id === sessionId)) return 'listed'
+  workspace.sessions.push(targetSessionRow(sessionId, summaries))
+  sortTargetSessions(workspace.sessions)
+  return 'resolved'
+}
+
 /**
  * Name every destination the editor offers.
+ *
+ * The response keeps `workspaces` and every existing field unchanged for old
+ * clients, adds `registryAvailable` so failure is distinguishable from an empty
+ * registry, and accepts an optional `sessionId` lookup hint. The hint only adds
+ * that conversation when a real live/stored header verifies its workspace cwd.
  * @param scheduler - owning store.
+ * @param request - inbound request, optionally carrying `?sessionId=…`.
  * @returns the workspaces with their non-archived sessions, newest first.
  */
-async function handleTargets(scheduler) {
-  const workspaces = await scheduler.workspaces()
+async function handleTargets(scheduler, request) {
+  const listing = await scheduler.workspaceListing()
   const archived = await scheduler.archivedSessionIds()
   const summaries = await scheduler.sessionSummaries(AbortSignal.timeout(LIST_TIMEOUT_MS))
   const items = []
-  for (const workspace of workspaces) {
+  for (const workspace of listing.workspaces) {
     if (typeof workspace.id !== 'string' || workspace.id.length === 0) continue
     const sessionIds = Array.isArray(workspace.sessionIds) ? workspace.sessionIds : []
     const sessions = []
     for (const sessionId of sessionIds) {
       if (typeof sessionId !== 'string' || sessionId.length === 0) continue
       if (archived.includes(sessionId)) continue
-      const summary = summaries?.get(sessionId)
-      const title = typeof summary?.title === 'string' && summary.title.length > 0 ? summary.title : undefined
-      sessions.push({
-        id: sessionId,
-        label: title ?? shortId(sessionId),
-        ...(title === undefined ? {} : { title }),
-        ...(Number.isFinite(summary?.updatedAt) ? { updatedAt: summary.updatedAt } : {}),
-        ...(typeof summary?.blank === 'boolean' ? { blank: summary.blank } : {}),
-        ...(typeof summary?.running === 'boolean' ? { running: summary.running } : {}),
-      })
+      sessions.push(targetSessionRow(sessionId, summaries))
     }
-    sessions.sort((left, right) => {
-      const leftMs = Number.isFinite(left.updatedAt) ? left.updatedAt : -1
-      const rightMs = Number.isFinite(right.updatedAt) ? right.updatedAt : -1
-      return rightMs - leftMs
-    })
+    sortTargetSessions(sessions)
     items.push({
       id: workspace.id,
       title: typeof workspace.title === 'string' ? workspace.title : '',
@@ -1657,7 +1768,23 @@ async function handleTargets(scheduler) {
       sessions,
     })
   }
-  return jsonOk({ workspaces: items })
+  const url = new URL(request?.url ?? '/', 'http://localhost')
+  const requested = url.searchParams.get('sessionId')
+  let sessionResolution
+  if (typeof requested === 'string' && requested.length > 0) {
+    if (!listing.available) {
+      sessionResolution = 'unavailable'
+    } else if (items.some(item => item.sessions.some(session => session.id === requested))) {
+      sessionResolution = 'listed'
+    } else {
+      sessionResolution = await resolveMissingTargetSession(scheduler, requested, archived, items, summaries)
+    }
+  }
+  return jsonOk({
+    workspaces: items,
+    registryAvailable: listing.available,
+    ...(sessionResolution === undefined ? {} : { sessionResolution }),
+  })
 }
 
 /**
@@ -1858,7 +1985,7 @@ export function apply(ctx) {
       path: ROUTE_PREFIX + '/targets',
       methods: ['GET'],
       requestBody: 'buffered',
-      fetch: async () => await handleTargets(scheduler),
+      fetch: async (request) => await handleTargets(scheduler, request),
     }))
 
     routes.push(mount({

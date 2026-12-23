@@ -989,6 +989,513 @@ test('the compose dialog offers a new conversation only for a resolvable workspa
   assert.equal(loading.defaultChoice, 'session', 'an unloaded target list does not promise a new conversation')
 })
 
+/**
+ * Build one normalized `/targets` snapshot for the destination-freshness tests.
+ * @param workspaces - workspace rows; a default private copy is used when omitted.
+ * @returns the snapshot.
+ */
+function destinationSnapshot(workspaces, extra = {}) {
+  return { workspaces, registryAvailable: true, ...extra }
+}
+
+/** One workspace row for destination-freshness tests. */
+function destinationWorkspace(id, title, path, sessionIds) {
+  return { id, title, path, sessions: sessionIds.map(sessionId => ({ id: sessionId })) }
+}
+
+/**
+ * Fake `/targets` loader whose each call gets its own controllable promise.
+ * @returns `{ calls, load }`, where each call records force/sessionId and exposes resolve/reject.
+ */
+function controlledTargetLoader() {
+  const calls = []
+  const load = (force, sessionId) => {
+    const gate = deferred()
+    calls.push({ force, sessionId, ...gate })
+    return gate.promise
+  }
+  return { calls, load }
+}
+
+test('a cached snapshot missing the session forces one refresh and adopts fresh workspace identity', async () => {
+  const internals = await loadInternals()
+  internals.targetCache.value = destinationSnapshot([
+    destinationWorkspace('ws-old', 'Old workspace', 'C:/old', ['session-old']),
+  ])
+  const fake = controlledTargetLoader()
+  const monitor = internals.createDestinationMonitor({ sessionId: 'session-new', load: fake.load, autoStart: false })
+  assert.equal(fake.calls.length, 0, 'construction alone does not fetch')
+  monitor.start()
+  assert.equal(fake.calls.length, 1, 'opening triggers exactly one forced refresh')
+  assert.equal(fake.calls[0].force, true, 'the dialog never trusts the cached snapshot as its final answer')
+  assert.equal(fake.calls[0].sessionId, 'session-new', 'the lookup names the current conversation')
+  assert.equal(monitor.getSnapshot().status, 'loading')
+
+  fake.calls[0].resolve(destinationSnapshot([
+    destinationWorkspace('ws-new', 'Refreshed workspace', 'C:/refreshed', ['session-new']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  const ready = monitor.getSnapshot()
+  assert.equal(ready.status, 'ready')
+  assert.equal(ready.unavailable, false)
+  assert.equal(ready.hintKey, null)
+  assert.equal(ready.canPickNew, true)
+  assert.equal(ready.choice, 'new', 'the auto-default lands on the refreshed workspace')
+  assert.deepEqual(ready.newTarget, { kind: 'new', cwd: 'C:/refreshed', workspaceId: 'ws-new' })
+  assert.equal(ready.workspaceTitle, 'Refreshed workspace')
+  assert.equal(ready.workspacePath, 'C:/refreshed')
+  assert.equal(fake.calls.length, 1, 'a successful refresh does not loop')
+  monitor.stop()
+})
+
+test('a fresh answer that moves or removes a cached session wins over the stale destination', async () => {
+  const internals = await loadInternals()
+  const stale = destinationSnapshot([
+    destinationWorkspace('ws-stale', 'Stale workspace', 'C:/stale', ['session-new']),
+  ])
+  internals.targetCache.value = stale
+
+  const movedLoader = controlledTargetLoader()
+  const moved = internals.createDestinationMonitor({ sessionId: 'session-new', load: movedLoader.load, autoStart: false })
+  moved.start()
+  assert.equal(moved.getSnapshot().newTarget, null, 'the stale cached destination is not shown while revalidating')
+  const movedGate = movedLoader.calls[0]
+  // Patch the answer to a different workspace before resolving the live fetch.
+  movedGate.resolve(destinationSnapshot([
+    destinationWorkspace('ws-moved', 'Moved workspace', 'C:/moved', ['session-new']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  assert.deepEqual(moved.getSnapshot().newTarget, { kind: 'new', cwd: 'C:/moved', workspaceId: 'ws-moved' },
+    'the fresh workspace wins')
+  assert.equal(moved.getSnapshot().workspaceTitle, 'Moved workspace')
+  moved.stop()
+
+  const removedLoader = controlledTargetLoader()
+  const removed = internals.createDestinationMonitor({ sessionId: 'session-new', load: removedLoader.load, autoStart: false })
+  removed.start()
+  removedLoader.calls[0].resolve(destinationSnapshot([
+    destinationWorkspace('ws-stale', 'Stale workspace', 'C:/stale', ['session-other']),
+  ]))
+  await tick()
+  const gone = removed.getSnapshot()
+  assert.equal(gone.status, 'ready')
+  assert.equal(gone.unavailable, true, 'only the fresh answer establishes a genuine no-workspace state')
+  assert.equal(gone.choice, 'session')
+  assert.deepEqual(gone.chosenTarget, { kind: 'session', sessionId: 'session-new' })
+  assert.equal(gone.newTarget, null, 'no stale new-conversation destination survives')
+  removed.stop()
+})
+
+test('pending revalidation is honest and This conversation stays selectable', async () => {
+  const internals = await loadInternals()
+  const fake = controlledTargetLoader()
+  const monitor = internals.createDestinationMonitor({ sessionId: 'session-new', load: fake.load, autoStart: false })
+  monitor.start()
+  const pending = monitor.getSnapshot()
+  assert.equal(pending.status, 'loading')
+  assert.equal(pending.hintKey, 'dialog.checkingDestination')
+  assert.notEqual(pending.hintKey, 'dialog.newUnavailable', 'pending data never claims the workspace is missing')
+  assert.equal(pending.unavailable, false)
+  assert.equal(pending.choice, 'session')
+  assert.deepEqual(pending.sessionTarget, { kind: 'session', sessionId: 'session-new' })
+  assert.equal(pending.canSubmit, false, 'the default destination cannot be saved before it resolves')
+  assert.equal(pending.newTarget, null)
+  assert.equal(pending.canPickNew, false)
+  monitor.stop()
+
+  const automatic = controlledTargetLoader()
+  const second = internals.createDestinationMonitor({ sessionId: 'session-new', load: automatic.load, autoStart: false })
+  second.start()
+  automatic.calls[0].resolve(destinationSnapshot([
+    destinationWorkspace('ws-a', 'Workspace A', 'C:/work/a', ['session-new']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  assert.equal(second.getSnapshot().choice, 'new', 'without an explicit pick the default updates to New')
+  assert.equal(second.getSnapshot().canSubmit, true)
+  second.stop()
+})
+
+test('an explicit destination pick stays sticky across refreshes and typing', async () => {
+  const internals = await loadInternals()
+  const fake = controlledTargetLoader()
+  const monitor = internals.createDestinationMonitor({ sessionId: 'session-new', load: fake.load, autoStart: true })
+  fake.calls[0].resolve(destinationSnapshot([
+    destinationWorkspace('ws-a', 'Workspace A', 'C:/work/a', ['session-new']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  assert.equal(monitor.getSnapshot().choice, 'new')
+  assert.equal(monitor.pick('session'), true)
+  assert.equal(monitor.getSnapshot().choice, 'session')
+  monitor.refresh()
+  assert.equal(monitor.getSnapshot().status, 'loading')
+  assert.equal(monitor.getSnapshot().picked, 'session', 'the explicit pick survives the pending refresh')
+  fake.calls[1].resolve(destinationSnapshot([
+    destinationWorkspace('ws-a', 'Workspace A', 'C:/work/a', ['session-new']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  assert.equal(monitor.getSnapshot().choice, 'session', 'a late successful refresh never overrides the pick')
+  assert.deepEqual(monitor.getSnapshot().chosenTarget, { kind: 'session', sessionId: 'session-new' })
+
+  assert.equal(monitor.pick('new'), true)
+  monitor.refresh()
+  assert.equal(monitor.getSnapshot().choice, 'new', 'the explicit New choice stays visible while revalidating')
+  assert.equal(monitor.getSnapshot().canPickNew, false, 'no unresolved target is offered during that revalidation')
+  assert.equal(monitor.getSnapshot().canSubmit, false, 'submission waits for fresh coordinates')
+  fake.calls[2].resolve(destinationSnapshot([
+    destinationWorkspace('ws-a', 'Workspace A renamed', 'C:/work/a2', ['session-new']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  const pickedNew = monitor.getSnapshot()
+  assert.equal(pickedNew.choice, 'new', 'an explicit New pick also stays sticky')
+  assert.deepEqual(pickedNew.chosenTarget, { kind: 'new', cwd: 'C:/work/a2', workspaceId: 'ws-a' },
+    'the new target uses fresh coordinates rather than stale ones')
+  monitor.stop()
+})
+
+test('refresh without the session shows the honest hint once and only explicit events refetch', async () => {
+  const internals = await loadInternals()
+  const fake = controlledTargetLoader()
+  const monitor = internals.createDestinationMonitor({ sessionId: 'session-new', load: fake.load, autoStart: true })
+  fake.calls[0].resolve(destinationSnapshot([
+    destinationWorkspace('ws-a', 'Workspace A', 'C:/work/a', ['session-other']),
+  ], { sessionResolution: 'not-found' }))
+  await tick()
+  const missing = monitor.getSnapshot()
+  assert.equal(missing.status, 'ready')
+  assert.equal(missing.unavailable, true)
+  assert.equal(missing.hintKey, 'dialog.newUnavailable')
+  assert.equal(missing.choice, 'session')
+  assert.deepEqual(missing.chosenTarget, { kind: 'session', sessionId: 'session-new' })
+  await tick(); await tick()
+  assert.equal(fake.calls.length, 1, 'a completed answer without the session never retriggers itself')
+
+  monitor.retry()
+  assert.equal(fake.calls.length, 2, 'explicit Retry starts one new forced request')
+  fake.calls[1].resolve(destinationSnapshot([
+    destinationWorkspace('ws-a', 'Workspace A', 'C:/work/a', ['session-other']),
+  ], { sessionResolution: 'not-found' }))
+  await tick()
+  assert.equal(monitor.getSnapshot().hintKey, 'dialog.newUnavailable')
+  assert.equal(fake.calls.length, 2)
+
+  monitor.setSession('session-other')
+  assert.equal(fake.calls.length, 3, 'a session change starts one new forced request')
+  assert.equal(fake.calls[2].sessionId, 'session-other')
+  fake.calls[2].resolve(destinationSnapshot([
+    destinationWorkspace('ws-a', 'Workspace A', 'C:/work/a', ['session-other']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  assert.equal(monitor.getSnapshot().choice, 'new')
+  monitor.stop()
+})
+
+test('a rejected targets lookup is a retryable error, never a missing-workspace result', async () => {
+  const internals = await loadInternals()
+  const fake = controlledTargetLoader()
+  const monitor = internals.createDestinationMonitor({ sessionId: 'session-new', load: fake.load, autoStart: true })
+  fake.calls[0].reject(Object.assign(new Error('temporary network failure'), { code: 'internal' }))
+  await tick()
+  const failed = monitor.getSnapshot()
+  assert.equal(failed.status, 'error')
+  assert.equal(failed.hintKey, 'dialog.targetsError')
+  assert.notEqual(failed.hintKey, 'dialog.newUnavailable')
+  assert.equal(failed.retryable, true)
+  assert.equal(failed.unavailable, false)
+  assert.equal(failed.choice, 'session')
+  assert.deepEqual(failed.sessionTarget, { kind: 'session', sessionId: 'session-new' })
+  assert.equal(failed.canSubmit, true, 'This conversation remains usable while the lookup is broken')
+  assert.equal(monitor.pick('new'), false, 'no new-conversation target can be picked from an error')
+
+  monitor.retry()
+  assert.equal(fake.calls.length, 2)
+  fake.calls[1].resolve(destinationSnapshot([
+    destinationWorkspace('ws-a', 'Workspace A', 'C:/work/a', ['session-new']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  const recovered = monitor.getSnapshot()
+  assert.equal(recovered.status, 'ready')
+  assert.equal(recovered.hintKey, null)
+  assert.equal(recovered.choice, 'new')
+  monitor.stop()
+})
+
+test('target answers are generation-ordered across refreshes, session switches and close', async () => {
+  const internals = await loadInternals()
+  const fake = controlledTargetLoader()
+  const monitor = internals.createDestinationMonitor({ sessionId: 'session-one', load: fake.load, autoStart: true })
+  const notifications = []
+  monitor.subscribe(() => notifications.push(monitor.getSnapshot().status))
+  monitor.refresh()
+  assert.equal(fake.calls.length, 2)
+  fake.calls[1].resolve(destinationSnapshot([
+    destinationWorkspace('ws-newer', 'Newer answer', 'C:/newer', ['session-one']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  assert.equal(monitor.getSnapshot().workspaceTitle, 'Newer answer')
+  fake.calls[0].resolve(destinationSnapshot([
+    destinationWorkspace('ws-older', 'Older answer', 'C:/older', ['session-one']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  assert.equal(monitor.getSnapshot().workspaceTitle, 'Newer answer', 'the slow older answer is dropped')
+  assert.deepEqual(monitor.getSnapshot().newTarget, { kind: 'new', cwd: 'C:/newer', workspaceId: 'ws-newer' })
+
+  monitor.setSession('session-two')
+  assert.equal(fake.calls.length, 3)
+  assert.equal(fake.calls[2].sessionId, 'session-two')
+  fake.calls[1].resolve(destinationSnapshot([
+    destinationWorkspace('ws-wrong', 'Wrong session answer', 'C:/wrong', ['session-one']),
+  ]))
+  await tick()
+  assert.equal(monitor.getSnapshot().status, 'loading', 'an old session answer never applies after the switch')
+  assert.equal(monitor.getSnapshot().workspaceTitle, '')
+  fake.calls[2].resolve(destinationSnapshot([
+    destinationWorkspace('ws-two', 'Workspace Two', 'C:/two', ['session-two']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  assert.equal(monitor.getSnapshot().workspaceTitle, 'Workspace Two')
+  assert.deepEqual(monitor.getSnapshot().chosenTarget, { kind: 'new', cwd: 'C:/two', workspaceId: 'ws-two' })
+
+  monitor.refresh()
+  const pendingAtClose = monitor.getSnapshot()
+  const countBeforeClose = fake.calls.length
+  const notificationsBeforeClose = notifications.length
+  monitor.stop()
+  fake.calls[countBeforeClose - 1].resolve(destinationSnapshot([
+    destinationWorkspace('ws-late', 'Late closed answer', 'C:/late', ['session-two']),
+  ], { sessionResolution: 'resolved' }))
+  await tick()
+  assert.equal(notifications.length, notificationsBeforeClose, 'a stopped dialog emits no state update')
+  assert.equal(monitor.getSnapshot(), pendingAtClose, 'a stopped dialog keeps its last snapshot object')
+  assert.equal(pendingAtClose.status, 'loading')
+
+  const broken = controlledTargetLoader()
+  const closed = internals.createDestinationMonitor({ sessionId: 'session-three', load: broken.load, autoStart: true })
+  const seen = []
+  closed.subscribe(() => seen.push(closed.getSnapshot().status))
+  closed.stop()
+  broken.calls[0].reject(new Error('late failure after close'))
+  await tick()
+  assert.deepEqual(seen, [], 'a late rejection after unmount updates nothing')
+})
+
+test('unavailable and plain-empty registries are honest; genuine no-workspace keeps the old hint', async () => {
+  const internals = await loadInternals()
+  assert.deepEqual(internals.targetsCheckState({ workspaces: [], registryAvailable: false }, 'session-a'),
+    { state: 'error', code: 'workspace-registry-unavailable' })
+  assert.deepEqual(internals.targetsCheckState({ workspaces: [] }, 'session-a'),
+    { state: 'error', code: 'targets-unconfirmed' })
+  assert.deepEqual(internals.targetsCheckState({ workspaces: [], registryAvailable: true }, 'session-a'),
+    { state: 'ready' })
+  assert.deepEqual(internals.targetsCheckState({
+    workspaces: [destinationWorkspace('ws-a', 'A', 'C:/a', ['session-a'])],
+    registryAvailable: true,
+    sessionResolution: 'ambiguous',
+  }, 'session-a'), { state: 'error', code: 'targets-ambiguous' })
+  assert.deepEqual(internals.targetsCheckState({
+    workspaces: [destinationWorkspace('ws-a', 'A', 'C:/a', ['session-a'])],
+    registryAvailable: true,
+    sessionResolution: 'unavailable',
+  }, 'session-a'), { state: 'error', code: 'targets-unavailable' })
+
+  const noWorkspace = internals.destinationUiState(destinationSnapshot([]), 'session-a', 'ready', null, null)
+  assert.equal(noWorkspace.status, 'ready')
+  assert.equal(noWorkspace.unavailable, true)
+  assert.equal(noWorkspace.hintKey, 'dialog.newUnavailable')
+  assert.equal(noWorkspace.choice, 'session')
+  assert.equal(noWorkspace.canSubmit, true)
+
+  const genuineNone = internals.destinationUiState(destinationSnapshot([
+    destinationWorkspace('ws-a', 'A', 'C:/a', ['session-other']),
+  ]), 'session-a', 'ready', null, null)
+  assert.equal(genuineNone.unavailable, true)
+  assert.equal(genuineNone.hintKey, 'dialog.newUnavailable')
+  assert.deepEqual(genuineNone.chosenTarget, { kind: 'session', sessionId: 'session-a' })
+
+  const fake = controlledTargetLoader()
+  const monitor = internals.createDestinationMonitor({ sessionId: 'session-a', load: fake.load, autoStart: true })
+  fake.calls[0].resolve({ workspaces: [], registryAvailable: false })
+  await tick()
+  assert.equal(monitor.getSnapshot().status, 'error')
+  assert.equal(monitor.getSnapshot().hintKey, 'dialog.targetsError')
+  assert.equal(monitor.getSnapshot().unavailable, false)
+  monitor.stop()
+})
+
+test('destinations that already worked keep New as default and This conversation always usable', async () => {
+  const internals = await loadInternals()
+  const snapshot = destinationSnapshot([
+    destinationWorkspace('ws-a', 'Workspace A', 'C:/work/a', ['session-a']),
+  ], { sessionResolution: 'listed' })
+  const ready = internals.destinationUiState(snapshot, 'session-a', 'ready', null, null)
+  assert.equal(ready.newTarget !== null, true)
+  assert.equal(ready.choice, 'new')
+  assert.equal(ready.defaultChoice, 'new')
+  assert.equal(ready.hintKey, null)
+  assert.equal(ready.canSubmit, true)
+  assert.deepEqual(ready.sessionTarget, { kind: 'session', sessionId: 'session-a' })
+  const explicit = internals.destinationUiState(snapshot, 'session-a', 'ready', null, 'session')
+  assert.equal(explicit.choice, 'session')
+  assert.deepEqual(explicit.chosenTarget, { kind: 'session', sessionId: 'session-a' })
+  assert.equal(explicit.canSubmit, true)
+  assert.equal(explicit.newTarget !== null, true, 'the other option remains offered')
+  const error = internals.destinationUiState(null, 'session-a', 'error', { code: 'internal' }, null)
+  assert.equal(error.status, 'error')
+  assert.equal(error.canSubmit, true)
+  assert.deepEqual(error.sessionTarget, { kind: 'session', sessionId: 'session-a' })
+})
+
+test('forced target loads are distinct and stale or failed answers never overwrite the newest cache', async () => {
+  const internals = await loadInternals()
+  const env = installBrowserEnv()
+  const first = deferred()
+  const second = deferred()
+  const calls = []
+  const stub = installFetch(async (call) => {
+    calls.push(call)
+    if (calls.length === 1) return first.promise
+    if (calls.length === 2) return second.promise
+    if (calls.length === 3) throw Object.assign(new Error('HTTP 503'), { code: 'internal' })
+    if (calls.length === 5) return okEnvelope({})
+    return okEnvelope(destinationSnapshot([
+      destinationWorkspace('ws-recovered', 'Recovered', 'C:/recovered', ['session-3']),
+    ], { sessionResolution: 'resolved' }))
+  })
+  try {
+    const p1 = internals.loadTargets(true, 'session one')
+    const p2 = internals.loadTargets(true, 'session two')
+    assert.equal(calls.length, 2, 'two forced callers start two distinct requests')
+    assert.equal(calls[0].url, '/api/dsh-scheduled-message/targets?sessionId=session%20one')
+    assert.equal(calls[1].url, '/api/dsh-scheduled-message/targets?sessionId=session%20two')
+    second.resolve(okEnvelope(destinationSnapshot([
+      destinationWorkspace('ws-new', 'Newest', 'C:/new', ['session-2']),
+    ], { sessionResolution: 'listed' })))
+    await p2
+    assert.equal(internals.targetCache.value.workspaces[0].title, 'Newest')
+    first.resolve(okEnvelope(destinationSnapshot([
+      destinationWorkspace('ws-old', 'Older', 'C:/old', ['session-1']),
+    ], { sessionResolution: 'listed' })))
+    await p1
+    assert.equal(internals.targetCache.value.workspaces[0].title, 'Newest', 'the older forced answer does not replace the newer cache')
+
+    const cached = await internals.loadTargets()
+    assert.equal(cached, internals.targetCache.value, 'non-forced callers still reuse the cached good value')
+    assert.equal(calls.length, 2)
+
+    await assert.rejects(internals.loadTargets(true, 'session-3'), /HTTP 503/)
+    assert.equal(internals.targetCache.value.workspaces[0].title, 'Newest', 'a failure is not cached as empty success')
+    assert.ok(internals.targetCache.error !== null)
+    const recovered = await internals.loadTargets(true, 'session-3')
+    assert.equal(calls.length, 4)
+    assert.equal(recovered.workspaces[0].title, 'Recovered')
+    assert.equal(internals.targetCache.error, null)
+    assert.throws(() => internals.normalizeTargets({}), /invalid/i)
+    await assert.rejects(internals.loadTargets(true, 'session-4'), /invalid/i)
+    assert.equal(internals.targetCache.loading, false, 'a malformed answer releases the loading state')
+    assert.equal(internals.targetCache.value.workspaces[0].title, 'Recovered', 'a malformed answer never replaces the last good snapshot')
+    assert.ok(internals.targetCache.error !== null, 'a malformed answer is retained as an error, not an empty success')
+    const retriedByCaller = await internals.loadTargets()
+    assert.equal(calls.length, 6, 'a non-forced caller retries after a failed cache instead of trusting the old value as fresh')
+    assert.equal(retriedByCaller.workspaces[0].title, 'Recovered')
+    assert.equal(internals.targetCache.error, null)
+  } finally {
+    stub.restore()
+    env.restore()
+  }
+})
+
+test('ScheduleDialog wiring shows checking, honors explicit picks through typing, saves fresh target and retries errors', async () => {
+  const hooks = createHookHarness()
+  const plugin = await loadBundle({ react: hooks.react })
+  const env = installBrowserEnv()
+  const gates = [deferred(), deferred(), deferred()]
+  const calls = []
+  const stub = installFetch(async (call) => {
+    calls.push(call)
+    const gate = gates[calls.length - 1]
+    if (gate === undefined) throw new Error('unexpected targets request')
+    return gate.promise
+  })
+  const en = JSON.parse(read('locale/en.json'))
+  const t = translate(en)
+  const submitted = []
+  const baseProps = {
+    t,
+    zone: 'UTC',
+    mode: 'create',
+    initial: undefined,
+    repeatLocked: false,
+    previewText: 'Initial draft',
+    attachmentCount: 0,
+    modelName: undefined,
+    others: [],
+    onClose: noop,
+    onSubmit: async (plan) => { submitted.push(plan) },
+  }
+  try {
+    let tree = hooks.mount(plugin.__internals.ScheduleDialog, { ...baseProps, sessionId: 'session-new' })
+    assert.equal(calls.length, 1, 'mounting the dialog forces one targets lookup')
+    assert.match(calls[0].url, /\/targets\?sessionId=session-new$/)
+    assert.ok(findNodeByText(tree, en['dialog.checkingDestination']), 'pending state is visible')
+    assert.equal(findNodeByText(tree, en['dialog.newUnavailable']), undefined, 'pending state never shows the false missing hint')
+    assert.equal(findButtonByText(tree, 'New conversation').props.disabled, true, 'New waits for fresh data')
+    assert.equal(findButtonByText(tree, 'This conversation').props.disabled, false, 'This conversation remains selectable')
+    assert.equal(nodesOf(tree).find(node => node.props?.className?.includes?.('dsm-btn-primary')).props.disabled, true,
+      'Schedule is blocked until the destination can no longer change')
+
+    findButtonByText(tree, 'This conversation').props.onClick()
+    tree = hooks.rerender()
+    assert.equal(findButtonByText(tree, 'This conversation').props['aria-pressed'], true, 'explicit This pick is stored')
+    gates[0].resolve(okEnvelope(destinationSnapshot([
+      destinationWorkspace('ws-fresh', 'Fresh workspace', 'C:/fresh', ['session-new']),
+    ], { sessionResolution: 'resolved' })))
+    tree = await flushAsync(hooks)
+    const newButton = () => findButtonByText(tree, 'New conversation')
+    assert.equal(newButton().props.disabled, false, 'New is enabled after fresh data arrives')
+    assert.equal(newButton().props.title, 'Fresh workspace — C:/fresh', 'the control exposes fresh title and path')
+    assert.equal(newButton().props['aria-pressed'], false, 'the explicit This pick is not overridden by the default')
+    assert.equal(findNodeByText(tree, en['dialog.checkingDestination']), undefined)
+    assert.equal(findNodeByText(tree, en['dialog.newUnavailable']), undefined)
+    assert.equal(nodesOf(tree).find(node => node.props?.className?.includes?.('dsm-btn-primary')).props.disabled, false,
+      'Schedule is usable once resolved')
+
+    newButton().props.onClick()
+    tree = hooks.rerender()
+    assert.equal(newButton().props['aria-pressed'], true, 'explicit New pick is stored')
+    tree = hooks.rerender({ ...baseProps, previewText: 'Typed more words', sessionId: 'session-new' })
+    assert.equal(newButton().props['aria-pressed'], true, 'typing does not overwrite the explicit pick')
+    await nodesOf(tree).find(node => node.props?.className?.includes?.('dsm-btn-primary')).props.onClick()
+    assert.equal(submitted.length, 1)
+    assert.deepEqual(submitted[0].target, { kind: 'new', cwd: 'C:/fresh', workspaceId: 'ws-fresh' },
+      'the submitted destination is the freshly resolved one')
+
+    hooks.unmount()
+    tree = hooks.mount(plugin.__internals.ScheduleDialog, { ...baseProps, sessionId: 'session-error', previewText: 'Error draft' })
+    assert.equal(calls.length, 2)
+    gates[1].reject(Object.assign(new Error('HTTP 503'), { code: 'internal' }))
+    tree = await flushAsync(hooks)
+    assert.ok(findNodeByText(tree, en['dialog.targetsError']), 'the distinct retryable error copy is visible')
+    assert.equal(findNodeByText(tree, en['dialog.newUnavailable']), undefined, 'an error is not called a missing workspace')
+    assert.equal(findButtonByText(tree, 'This conversation').props['aria-pressed'], true, 'the error falls back to the usable current conversation')
+    const retry = findButtonByText(tree, 'Retry')
+    assert.ok(retry !== undefined, 'the error offers Retry')
+    retry.props.onClick()
+    tree = hooks.rerender()
+    assert.equal(calls.length, 3, 'Retry forces exactly one new lookup')
+    assert.ok(findNodeByText(tree, en['dialog.checkingDestination']))
+    gates[2].resolve(okEnvelope(destinationSnapshot([
+      destinationWorkspace('ws-recovered', 'Recovered workspace', 'C:/recovered', ['session-error']),
+    ], { sessionResolution: 'resolved' })))
+    tree = await flushAsync(hooks)
+    assert.equal(findNodeByText(tree, en['dialog.targetsError']), undefined)
+    assert.equal(findButtonByText(tree, 'New conversation').props.disabled, false)
+    assert.equal(findButtonByText(tree, 'New conversation').props['aria-pressed'], true, 'after retry the auto-default is New')
+  } finally {
+    hooks.unmount()
+    stub.restore()
+    env.restore()
+  }
+})
+
 // ---------------------------------------------------------------- auto-continue UI
 
 /** Flatten a fake React tree into an array of elements for lookup. */

@@ -41,6 +41,9 @@
   "dialog.destination": "Send to",
   "dialog.thisConversation": "This conversation",
   "dialog.newUnavailable": "This conversation's workspace could not be found, so a new conversation cannot be created from here.",
+  "dialog.checkingDestination": "Checking destination…",
+  "dialog.targetsError": "Couldn’t check this conversation’s workspace.",
+  "dialog.retryTargets": "Retry",
   "dialog.conflictHint": "Another message is already scheduled for this conversation around this time, so this one may wait for the earlier turn to finish.",
 
   "repeat.daily": "Daily",

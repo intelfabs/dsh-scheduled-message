@@ -24,7 +24,7 @@ message: if its turn ends on a lost connection, the Host sends a bounded continu
 |---|---|
 | **Schedule** button | Orange pill beside Send in the composer tool row. Disabled while the draft is empty or the composer is busy. |
 | **Alt+Enter** (Option+Enter on macOS) | Opens the same dialog. Registered as an editable-region shortcut, editable in Settings › Shortcuts. |
-| **Dialog** | Date, hour 1–12, minute, AM/PM, quick picks, a destination that starts on **New conversation** (one click back to **This conversation**), a "Sends …" summary, and an optional **Repeat** row. Backdrop/Escape close, focus returns to the composer. |
+| **Dialog** | Date, hour 1–12, minute, AM/PM, quick picks, a destination that starts on **New conversation** (one click back to **This conversation**), a "Sends …" summary, and an optional **Repeat** row. The destination is revalidated fresh on every open and session change: a pending lookup says **Checking destination…**, a failure gets its own retryable message, explicit picks stay sticky, and only a fresh healthy answer without the session shows the old workspace-missing hint. Backdrop/Escape close, focus returns to the composer. |
 | **Scheduled tab** | Every scheduled message, across every conversation, grouped by day. Hover actions: **Send now**, **Edit**, **Delete**. Failed rows show the reason plus **Retry**. |
 | **+ Queue new session** | On the **Scheduled** page. Queue a fresh conversation to start after a chosen source session finishes and becomes idle; it receives only the message and attachments you enter. |
 | **Editor** | Change the time, the text, images and files, and the destination — an existing conversation or a new one that is created when the message is due. Saves detect concurrent edits instead of overwriting them. |
@@ -307,18 +307,30 @@ npm run check     # static gates
 
 ## Status
 
-**Working tree after 0.6.0 (no version bump yet):** the **Follow-up sessions** feature described
-above is implemented. `npm test` passes 94 core tests, 52 client tests, the timed-message Host smoke
-(417 assertions) and the deterministic follow-up Host smoke; `npm run build` and `npm run check` pass
-with a fresh bundle and 331 complete keys in each dictionary. Implementation and tests ran in this
-working tree against the installed DSH 0.3.0-rc.4 source API. The verified build was also deployed
-into the desktop profile and exercised live in DeepSeek Harness: the dialog, source switching with
-draft/override retention, queued waiting notice, 3-second delivery, guarded auto-open, a real model
-reply in the newly created conversation, recent history, manual **Open**, inline **Keep waiting** /
-**Cancel follow-up**, and **Clear history** removing the two settled test rows while leaving the
-created conversation intact. Still not manually exercised: dark theme, 320 px/phone keyboard,
-screen reader, two visible tabs, attachments through the native picker, hard crash, and a delivery
-after closing all tabs ([`docs/DETAIL.md` §11](docs/DETAIL.md#11-followup-sessions)).
+**0.7.1 (patch release):** the **Follow-up sessions** feature described
+above remains implemented, and the timed **Schedule message** dialog now revalidates its destination
+data on every open and session change. It never decides *New conversation* is unavailable from a
+stale `/targets` cache: pending lookups say **Checking destination…**, lookup failures show a distinct
+retryable message and leave **This conversation** usable, explicit destination picks stay sticky, and
+only a fresh healthy answer without the session shows the old workspace-missing hint. The Host
+`/targets` route adds `registryAvailable` and optional `sessionId` resolution metadata while keeping
+every existing field and delivery rule unchanged. `npm test` passes 94 core tests, 63 client tests,
+the timed-message Host smoke (449 assertions) and the deterministic follow-up Host smoke;
+`npm run build` and `npm run check` pass with a fresh bundle and 334 complete keys in each dictionary.
+
+The verified build was deployed into the desktop profile and exercised live in DeepSeek Harness on
+DSH 0.3.0-rc.4: pre-fix stale-cache reproduction, two dialog opens in an existing conversation, a
+brand-new conversation created without reloading, a marker scheduled to **New conversation** that
+created one new session and received a real model reply, **This conversation** delivery into the
+original session without creating another, reload while open, cross-workspace conversation switching,
+and a **+ Queue new session** dialog smoke check (cancelled). The error path was covered by automated
+tests but not forced against the live Host. Still not manually exercised in this pass: dark theme,
+sub-640 px phone keyboard (the Desktop window clamps at 911 px), 200% zoom, screen reader, native
+attachment picker, hard crash, and close-all-tabs delivery. The earlier follow-up pass remains
+documented in [`docs/DETAIL.md` §11.6](docs/DETAIL.md#116-tests-and-evidence); this pass only
+re-smoked its dialog. Details of the fix and evidence are in
+[`docs/DETAIL.md` §12](docs/DETAIL.md#12-fresh-destination-resolution-in-the-schedule-dialog) and
+[`plans/fix-new-conversation-unavailable/HANDOFF.md`](plans/fix-new-conversation-unavailable/HANDOFF.md).
 
 `0.6.0`. 69 core tests, 33 client tests, one Host smoke scenario with 405 assertions, the static
 gates and bundle freshness all pass. The 0.6.0 changes add automatic continuation; they have been

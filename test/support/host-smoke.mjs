@@ -136,6 +136,9 @@ function createHost(options = {}) {
     scheduleListCalls: [],
     scheduleListError: null,
     scheduleListValue: { items: [], shown: 0, total: 0, limit: 100, offset: 0 },
+    registryListError: null,
+    liveSessions: new Map(),
+    storedHeaders: [],
   }
   let imageSeq = 0
 
@@ -262,6 +265,11 @@ function createHost(options = {}) {
 
   const workspaceRegistry = {
     list() {
+      if (state.registryListError !== null) {
+        const error = state.registryListError
+        state.registryListError = null
+        throw error
+      }
       return workspaces
     },
     get archivedSessionIds() {
@@ -274,6 +282,17 @@ function createHost(options = {}) {
     sessionController,
     attachments,
     fileUploads,
+    ...(options.withSessions === false ? {} : {
+      sessions: {
+        get(id) { return state.liveSessions.get(id) },
+        list() { return [...state.liveSessions.values()] },
+      },
+    }),
+    ...(options.withPersistence === false ? {} : {
+      sessionPersistence: {
+        async list() { return state.storedHeaders },
+      },
+    }),
     connection: {
       fetch: {
         register(route) {
@@ -906,6 +925,7 @@ export async function runHostSmoke() {
 
   // 22. /targets names workspaces and their live conversations.
   const targets = await body(created('/targets'), {})
+  equal(targets.value.registryAvailable, true, '/targets distinguishes a healthy registry from a missing one')
   equal(targets.value.workspaces.length, 3, '/targets lists every workspace')
   const wsA = targets.value.workspaces.find(item => item.id === 'ws-a')
   equal(wsA.title, 'Workspace A', 'a workspace carries its title')
@@ -1322,8 +1342,102 @@ export async function runHostSmoke() {
   const noTargets = await body(routeOf(registrylessHost.routes, PREFIX + '/targets'), {})
   equal(noTargets.ok, true, '/targets still answers without a registry')
   equal(noTargets.value.workspaces, [], '/targets names no workspace without a registry')
+  equal(noTargets.value.registryAvailable, false, 'a missing registry is explicitly unavailable, not truthfully empty')
+  const noTargetsWithHint = await body(routeOf(registrylessHost.routes, PREFIX + '/targets'), { query: '?sessionId=session-a' })
+  equal(noTargetsWithHint.value.sessionResolution, 'unavailable', 'a targeted lookup without a registry cannot pretend to resolve')
   const noLabels = await schedule(registrylessHost, { text: 'no registry' })
   equal(noLabels.created.ok, true, 'a message can still be scheduled without a registry')
+
+  // 29a. A throwing registry and a genuinely empty registry are distinguishable.
+  const failingRegistryHost = createHost()
+  apply(failingRegistryHost.ctx)
+  await until(() => failingRegistryHost.storageDomain.opened.length > 0, 'the registry-failure Host domain to open')
+  failingRegistryHost.state.registryListError = new Error('registry read exploded')
+  const failedRegistryTargets = await body(routeOf(failingRegistryHost.routes, PREFIX + '/targets'), { query: '?sessionId=session-a' })
+  equal(failedRegistryTargets.ok, true, '/targets keeps its envelope when the registry throws')
+  equal(failedRegistryTargets.value.workspaces, [], 'the failed listing is empty')
+  equal(failedRegistryTargets.value.registryAvailable, false, 'the failed listing is marked unavailable')
+  equal(failedRegistryTargets.value.sessionResolution, 'unavailable', 'the failed listing cannot resolve a session')
+  ok(failingRegistryHost.log.some(([level, text]) => level === 'warn' && text.includes('reading workspaces failed')),
+    'the registry failure is logged as a warning')
+  const recoveredRegistryTargets = await body(routeOf(failingRegistryHost.routes, PREFIX + '/targets'), {})
+  equal(recoveredRegistryTargets.value.registryAvailable, true, 'a later successful read reports the registry available again')
+
+  const emptyRegistryHost = createHost({ workspaces: [] })
+  apply(emptyRegistryHost.ctx)
+  await until(() => emptyRegistryHost.storageDomain.opened.length > 0, 'the empty-registry Host domain to open')
+  const emptyRegistryTargets = await body(routeOf(emptyRegistryHost.routes, PREFIX + '/targets'), {})
+  equal(emptyRegistryTargets.value.workspaces, [], 'an empty registry lists no workspaces')
+  equal(emptyRegistryTargets.value.registryAvailable, true, 'an empty healthy registry is distinguishable from a failure')
+
+  // 29b. A targeted lookup may surface a live/stored session missing from filtered membership.
+  const resolverWorkspaces = [
+    { id: 'ws-a', path: 'C:/work/a', title: 'Workspace A', sessionIds: ['session-a'] },
+    { id: 'ws-b', path: 'C:/work/b', title: 'Workspace B', sessionIds: ['session-b'] },
+    { id: 'ws-c', path: 'C:/work/c', title: 'Workspace C', sessionIds: ['session-c'] },
+  ]
+  const resolverHost = createHost({ workspaces: resolverWorkspaces, archived: ['session-archived'] })
+  apply(resolverHost.ctx)
+  await until(() => resolverHost.storageDomain.opened.length > 0, 'the resolver Host domain to open')
+  const resolverRoute = routeOf(resolverHost.routes, PREFIX + '/targets')
+  resolverHost.state.summaries = [
+    { sessionId: 'session-new', title: 'Fresh new conversation', updatedAt: 9000, running: true, blank: false },
+  ]
+  resolverHost.state.liveSessions.set('session-new', { header: { id: 'session-new', cwd: 'C:/work/a' } })
+  const plainResolverTargets = await body(resolverRoute, {})
+  equal(plainResolverTargets.value.workspaces.find(item => item.id === 'ws-a').sessions.map(item => item.id),
+    ['session-a'], 'a plain /targets request keeps its existing membership answer')
+  const resolvedTargets = await body(resolverRoute, { query: '?sessionId=session-new' })
+  equal(resolvedTargets.value.sessionResolution, 'resolved', 'a live header cwd resolves the missing session to a real workspace')
+  const resolvedA = resolvedTargets.value.workspaces.find(item => item.id === 'ws-a')
+  equal(resolvedA.sessions.map(item => item.id), ['session-new', 'session-a'],
+    'the verified session is added to its owning workspace and sorted newest first')
+  equal(resolvedA.sessions[0].title, 'Fresh new conversation', 'the resolver joins the existing summary fields')
+  equal(resolvedA.sessions[0].running, true, 'the resolver keeps the running flag')
+  equal(resolvedA.sessions[0].blank, false, 'the resolver keeps the blank flag')
+  equal(resolvedA.sessions[0].updatedAt, 9000, 'the resolver keeps the activity instant')
+  equal(resolvedA.sessions[0].label, 'Fresh new conversation', 'the row carries the same label/title pair as listed rows')
+  const stillPlain = await body(resolverRoute, {})
+  equal(stillPlain.value.workspaces.find(item => item.id === 'ws-a').sessions.map(item => item.id), ['session-a'],
+    'resolution never mutates durable or registry membership')
+
+  const listedTargets = await body(resolverRoute, { query: '?sessionId=session-b' })
+  equal(listedTargets.value.sessionResolution, 'listed', 'a session already in the list is reported as listed')
+  equal(listedTargets.value.workspaces.find(item => item.id === 'ws-b').sessions.map(item => item.id), ['session-b'],
+    'an already-listed session is never duplicated')
+
+  const unknownTargets = await body(resolverRoute, { query: '?sessionId=session-unknown' })
+  equal(unknownTargets.value.sessionResolution, 'not-found', 'an unknown session fails closed')
+  ok(unknownTargets.value.workspaces.every(item => item.sessions.every(session => session.id !== 'session-unknown')),
+    'an unknown session is never attached to a workspace')
+
+  resolverHost.state.liveSessions.set('session-archived', { header: { id: 'session-archived', cwd: 'C:/work/a' } })
+  const archivedTargets = await body(resolverRoute, { query: '?sessionId=session-archived' })
+  equal(archivedTargets.value.sessionResolution, 'archived', 'an archived session fails closed even when it has a cwd')
+  ok(archivedTargets.value.workspaces.every(item => item.sessions.every(session => session.id !== 'session-archived')),
+    'an archived session is never added')
+
+  resolverWorkspaces.push({ id: 'ws-a-alias', path: 'C:/work/a', title: 'Duplicate path', sessionIds: [] })
+  resolverHost.state.liveSessions.set('session-ambiguous', { header: { id: 'session-ambiguous', cwd: 'C:/work/a' } })
+  const ambiguousTargets = await body(resolverRoute, { query: '?sessionId=session-ambiguous' })
+  equal(ambiguousTargets.value.sessionResolution, 'ambiguous', 'two workspaces with the same path fail closed')
+  ok(ambiguousTargets.value.workspaces.every(item => item.sessions.every(session => session.id !== 'session-ambiguous')),
+    'an ambiguous session is not guessed into either workspace')
+  resolverWorkspaces.pop()
+
+  resolverHost.state.storedHeaders = [{ header: { id: 'session-stored', cwd: 'C:\\work\\c' } }]
+  const storedTargets = await body(resolverRoute, { query: '?sessionId=session-stored' })
+  equal(storedTargets.value.sessionResolution, 'resolved', 'a stored header is the fallback for a conversation that is not live')
+  ok(storedTargets.value.workspaces.find(item => item.id === 'ws-c').sessions.some(session => session.id === 'session-stored'),
+    'the stored conversation resolves to its cwd workspace')
+
+  const noLookupHost = createHost({ withSessions: false, withPersistence: false })
+  apply(noLookupHost.ctx)
+  await until(() => noLookupHost.storageDomain.opened.length > 0, 'the no-session-lookup Host domain to open')
+  const unavailableResolve = await body(routeOf(noLookupHost.routes, PREFIX + '/targets'), { query: '?sessionId=session-unlisted' })
+  equal(unavailableResolve.value.sessionResolution, 'unavailable', 'missing live and stored lookup services are distinguishable from unknown')
+  ok(unavailableResolve.value.workspaces.every(item => item.sessions.every(session => session.id !== 'session-unlisted')),
+    'unavailable lookup services never fabricate membership')
 
   // 30. /clear-history drops finished entries and nothing else.
   const clearHost = createHost()

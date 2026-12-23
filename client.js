@@ -2477,6 +2477,9 @@ const EN = {
   "dialog.destination": "Send to",
   "dialog.thisConversation": "This conversation",
   "dialog.newUnavailable": "This conversation's workspace could not be found, so a new conversation cannot be created from here.",
+  "dialog.checkingDestination": "Checking destination…",
+  "dialog.targetsError": "Couldn’t check this conversation’s workspace.",
+  "dialog.retryTargets": "Retry",
   "dialog.conflictHint": "Another message is already scheduled for this conversation around this time, so this one may wait for the earlier turn to finish.",
   "repeat.daily": "Daily",
   "repeat.weekdays": "Weekdays",
@@ -2811,6 +2814,9 @@ const ZH = {
   "dialog.destination": "发送到",
   "dialog.thisConversation": "当前会话",
   "dialog.newUnavailable": "找不到此会话所属的工作区，因此无法从这里创建新会话。",
+  "dialog.checkingDestination": "正在检查发送目标…",
+  "dialog.targetsError": "无法检查此会话所属的工作区。",
+  "dialog.retryTargets": "重试",
   "dialog.conflictHint": "这个时间前后已经有一条消息发往同一会话，这条可能要等前一轮结束才会送达。",
   "repeat.daily": "每天",
   "repeat.weekdays": "工作日",
@@ -3554,25 +3560,69 @@ function createClientPlugin(require) {
   /** The `/targets` answer is cached: the editor is opened many times per session. */
   const targetCache = { value: null, loading: false, error: null }
   let targetInFlight = null
+  let targetRequestSeq = 0
 
-  function loadTargets(force) {
-    if (force !== true && targetCache.value !== null) return Promise.resolve(targetCache.value)
-    if (targetInFlight !== null) return targetInFlight
+  /**
+   * Keep a `/targets` answer without turning malformed data into an empty registry.
+   * @param value - raw value returned by the Host.
+   * @returns the normalized snapshot.
+   */
+  function normalizeTargets(value) {
+    if (value === null || typeof value !== 'object' || !Array.isArray(value.workspaces)) {
+      throw Object.assign(new Error('The targets response is invalid.'), { code: 'invalid-targets' })
+    }
+    return {
+      workspaces: value.workspaces,
+      ...(typeof value.registryAvailable === 'boolean' ? { registryAvailable: value.registryAvailable } : {}),
+      ...(typeof value.sessionResolution === 'string' ? { sessionResolution: value.sessionResolution } : {}),
+    }
+  }
+
+  /**
+   * Add the current session as a targeted lookup hint without changing ordinary
+   * list callers. A forced request never joins an older in-flight response.
+   * @param force - whether to start a distinct fresh request.
+   * @param sessionId - current conversation to ask the Host to verify.
+   * @returns the normalized snapshot.
+   */
+  function loadTargets(force, sessionId) {
+    if (force !== true && targetCache.value !== null && targetCache.error === null) return Promise.resolve(targetCache.value)
+    if (force !== true && targetInFlight !== null) return targetInFlight
+    targetRequestSeq += 1
+    const seq = targetRequestSeq
     targetCache.loading = true
-    targetInFlight = requestJson(API + '/targets', { method: 'GET' }).then((value) => {
-      const targets = { workspaces: Array.isArray(value?.workspaces) ? value.workspaces : [] }
-      targetCache.value = targets
-      targetCache.loading = false
-      targetCache.error = null
-      targetInFlight = null
+    const query = typeof sessionId === 'string' && sessionId.length > 0
+      ? '?sessionId=' + encodeURIComponent(sessionId)
+      : ''
+    const promise = requestJson(API + '/targets' + query, { method: 'GET' }).then((value) => {
+      let targets
+      try {
+        targets = normalizeTargets(value)
+      } catch (error) {
+        if (seq === targetRequestSeq) {
+          targetCache.loading = false
+          targetCache.error = error
+          targetInFlight = null
+        }
+        throw error
+      }
+      if (seq === targetRequestSeq) {
+        targetCache.value = targets
+        targetCache.loading = false
+        targetCache.error = null
+        targetInFlight = null
+      }
       return targets
     }, (error) => {
-      targetCache.loading = false
-      targetCache.error = error
-      targetInFlight = null
+      if (seq === targetRequestSeq) {
+        targetCache.loading = false
+        targetCache.error = error
+        targetInFlight = null
+      }
       throw error
     })
-    return targetInFlight
+    targetInFlight = promise
+    return promise
   }
 
   // ---------------------------------------------------------------- follow-up store
@@ -4027,12 +4077,243 @@ function createClientPlugin(require) {
       sessionTarget: typeof sessionId === 'string' && sessionId.length > 0 ? { kind: 'session', sessionId } : null,
       newTarget,
       workspaceTitle: typeof workspace?.title === 'string' ? workspace.title : '',
+      workspacePath: typeof workspace?.path === 'string' ? workspace.path : '',
       unavailable: newTarget === null,
       // A new conversation is what the dialog lands on; without a resolvable
       // workspace the only usable destination is this conversation.
       defaultChoice: newTarget === null ? 'session' : 'new',
     }
   }
+
+  /**
+   * Decide whether one `/targets` answer can be trusted for destination choice.
+   *
+   * An unavailable registry and an ambiguous session lookup are errors, not
+   * proof that the conversation has no workspace. A plain empty list without
+   * the explicit availability marker is unconfirmed for the same reason; older
+   * Hosts sent that shape for every registry failure.
+   * @param targets - normalized snapshot, or null.
+   * @param sessionId - current conversation.
+   * @returns `{ state: 'ready' | 'error', code? }`.
+   */
+  function targetsCheckState(targets, sessionId) {
+    if (targets === null || typeof targets !== 'object' || !Array.isArray(targets.workspaces)) {
+      return { state: 'error', code: 'invalid-targets' }
+    }
+    if (targets.registryAvailable === false) return { state: 'error', code: 'workspace-registry-unavailable' }
+    if (targets.sessionResolution === 'unavailable' || targets.sessionResolution === 'ambiguous') {
+      return { state: 'error', code: 'targets-' + targets.sessionResolution }
+    }
+    if (targets.workspaces.length === 0 && targets.registryAvailable !== true) {
+      return { state: 'error', code: 'targets-unconfirmed' }
+    }
+    const validSession = typeof sessionId === 'string' && sessionId.length > 0
+    return validSession ? { state: 'ready' } : { state: 'error', code: 'invalid-session' }
+  }
+
+  /**
+   * Pure destination view for one dialog state.
+   *
+   * Loading never uses a stale answer and never claims the workspace is missing.
+   * A real error has its own retryable state; only a ready snapshot that lacks
+   * the session for a healthy registry shows `dialog.newUnavailable`.
+   * @param targets - the last applied `/targets` snapshot, or null.
+   * @param sessionId - current conversation.
+   * @param status - `loading`, `ready`, or `error`.
+   * @param failure - `{ code }` for an error state.
+   * @param picked - explicit `'session'` or `'new'`, or null for auto-default.
+   * @returns the complete view consumed by the dialog.
+   */
+  function destinationUiState(targets, sessionId, status, failure, picked) {
+    const sessionTarget = typeof sessionId === 'string' && sessionId.length > 0
+      ? { kind: 'session', sessionId }
+      : null
+    const preference = picked === 'new' || picked === 'session' ? picked : null
+    if (status !== 'ready') {
+      if (status === 'error') {
+        return {
+          status: 'error',
+          error: typeof failure?.code === 'string' ? failure.code : 'targets-fetch-failed',
+          sessionTarget,
+          newTarget: null,
+          workspaceTitle: '',
+          workspacePath: '',
+          unavailable: false,
+          defaultChoice: 'session',
+          choice: 'session',
+          canPickNew: false,
+          canSubmit: sessionTarget !== null,
+          hintKey: 'dialog.targetsError',
+          retryable: true,
+          chosenTarget: sessionTarget,
+          picked: preference,
+        }
+      }
+      return {
+        status: 'loading',
+        error: null,
+        sessionTarget,
+        newTarget: null,
+        workspaceTitle: '',
+        workspacePath: '',
+        unavailable: false,
+        defaultChoice: 'session',
+        // Keep an explicit New pick visible while revalidating, but with no
+        // resolved target and submission locked; an automatic default still
+        // stays on the always-usable current conversation until ready.
+        choice: preference === 'new' ? 'new' : 'session',
+        canPickNew: false,
+        canSubmit: false,
+        hintKey: 'dialog.checkingDestination',
+        retryable: false,
+        chosenTarget: null,
+        picked: preference,
+      }
+    }
+    const choices = destinationChoices(targets, sessionId)
+    const hasNew = choices.newTarget !== null && choices.newTarget !== undefined
+    const choice = preference === 'session'
+      ? 'session'
+      : preference === 'new' && hasNew
+        ? 'new'
+        : preference === null
+          ? choices.defaultChoice
+          : 'session'
+    const chosenTarget = choice === 'new' && hasNew ? choices.newTarget : choices.sessionTarget
+    return {
+      status: 'ready',
+      error: null,
+      sessionTarget: choices.sessionTarget,
+      newTarget: choices.newTarget,
+      workspaceTitle: choices.workspaceTitle,
+      workspacePath: choices.workspacePath,
+      unavailable: choices.unavailable,
+      defaultChoice: choices.defaultChoice,
+      choice,
+      canPickNew: hasNew,
+      canSubmit: chosenTarget !== null,
+      hintKey: hasNew ? null : 'dialog.newUnavailable',
+      retryable: false,
+      chosenTarget,
+      picked: preference,
+    }
+  }
+
+  /**
+   * Per-dialog destination monitor: one forced lookup per start/session/retry.
+   *
+   * The loader is injected so the complete freshness, race-ordering, sticky
+   * choice and retry state machine can be driven without a browser. Only the
+   * newest generation may apply its answer; stopped monitors update nothing.
+   * @param options - `sessionId`, `load(force, sessionId)`, optional `autoStart`.
+   * @returns the monitor facade.
+   */
+  function createDestinationMonitor(options) {
+    const load = typeof options?.load === 'function' ? options.load : loadTargets
+    let sessionId = typeof options?.sessionId === 'string' && options.sessionId.length > 0 ? options.sessionId : null
+    let picked = null
+    let active = false
+    let generation = 0
+    let status = 'loading'
+    let targets = null
+    let failure = null
+    let snapshot = destinationUiState(targets, sessionId, status, failure, picked)
+    const listeners = new Set()
+
+    const emit = () => {
+      if (!active) return
+      snapshot = destinationUiState(targets, sessionId, status, failure, picked)
+      for (const listener of [...listeners]) {
+        try {
+          listener()
+        } catch {
+          // One failing subscriber must not stop the other subscribers.
+        }
+      }
+    }
+
+    const request = () => {
+      if (!active) return
+      generation += 1
+      const token = generation
+      status = 'loading'
+      targets = null
+      failure = null
+      emit()
+      let pending
+      try {
+        pending = Promise.resolve(load(true, sessionId))
+      } catch (error) {
+        pending = Promise.reject(error)
+      }
+      pending.then((value) => {
+        if (!active || token !== generation) return
+        const checked = targetsCheckState(value, sessionId)
+        if (checked.state !== 'ready') {
+          status = 'error'
+          targets = null
+          failure = checked
+          emit()
+          return
+        }
+        status = 'ready'
+        targets = value
+        failure = null
+        emit()
+      }, (error) => {
+        if (!active || token !== generation) return
+        status = 'error'
+        targets = null
+        failure = { code: typeof error?.code === 'string' ? error.code : 'targets-fetch-failed' }
+        emit()
+      })
+    }
+
+    const monitor = {
+      subscribe(listener) {
+        if (typeof listener === 'function') listeners.add(listener)
+        return () => listeners.delete(listener)
+      },
+      getSnapshot() {
+        return snapshot
+      },
+      start() {
+        if (active) return
+        active = true
+        request()
+      },
+      stop() {
+        active = false
+        generation += 1
+      },
+      setSession(next) {
+        const normalized = typeof next === 'string' && next.length > 0 ? next : null
+        if (normalized === sessionId) return
+        sessionId = normalized
+        if (active) request()
+        else snapshot = destinationUiState(null, sessionId, 'loading', null, picked)
+      },
+      refresh() {
+        request()
+      },
+      retry() {
+        request()
+      },
+      pick(choice) {
+        if (!active || (choice !== 'session' && choice !== 'new')) return false
+        if (choice === 'new' && snapshot.canPickNew !== true) return false
+        if (picked === choice) return true
+        picked = choice
+        emit()
+        return true
+      },
+    }
+    if (options?.autoStart !== false) monitor.start()
+    return monitor
+  }
+
+  const NOOP_SUBSCRIBE = () => () => {}
+  const NO_TARGET_SNAPSHOT = () => null
 
   /** Pure card model: everything the card renders, with no DOM access. */
   function cardModel(record, zone, index) {
@@ -5296,20 +5577,38 @@ function createClientPlugin(require) {
    *   keep the dialog open with an inline error).
    */
   function ScheduleDialog(props) {
-    const { t, zone, mode, initial, repeatLocked, previewText, attachmentCount, modelName, destination, others, onSubmit, onClose } = props
+    const { t, zone, mode, initial, repeatLocked, previewText, attachmentCount, modelName, sessionId, destination: legacyDestination, others, onSubmit, onClose } = props
     const locale = currentLocale()
     const titleId = useId()
     const panel = useRef(null)
     const restore = useRef(null)
+    const hasSession = typeof sessionId === 'string' && sessionId.length > 0
+    // The live dialog owns a small generation-guarded store. A legacy static
+    // caller may still pass `destination` without a session.
+    const monitor = useMemo(() => hasSession
+      ? createDestinationMonitor({
+        sessionId,
+        autoStart: false,
+        load: (force, wantedSessionId) => loadTargets(true, wantedSessionId),
+      })
+      : null, [hasSession, sessionId])
+    useEffect(() => {
+      if (monitor === null) return undefined
+      monitor.start()
+      return () => monitor.stop()
+    }, [monitor])
+    const monitoredDestination = useSyncExternalStore(
+      monitor === null ? NOOP_SUBSCRIBE : monitor.subscribe,
+      monitor === null ? NO_TARGET_SNAPSHOT : monitor.getSnapshot,
+      monitor === null ? NO_TARGET_SNAPSHOT : monitor.getSnapshot,
+    )
+    const destination = monitor === null ? legacyDestination : monitoredDestination
 
     const [selection, setSelection] = useState(() => initial ?? defaultSelection(zone))
     const [repeat, setRepeat] = useState(null)
     const [autoMax, setAutoMax] = useState(null)
     const [busy, setBusy] = useState(false)
     const [error, setError] = useState(null)
-    // null until the user picks: the dialog follows the destination default, which
-    // can arrive a moment later when `/targets` answers.
-    const [picked, setPicked] = useState(null)
 
     const resolved = useMemo(() => resolveSelection(selection, zone), [selection, zone])
     const now = Date.now()
@@ -5331,16 +5630,23 @@ function createClientPlugin(require) {
     // default follows `/targets`, so a dialog opened before that answer arrives
     // still ends up on New once the workspace is known, unless the user has picked.
     const defaultChoice = destination?.defaultChoice === 'new' ? 'new' : 'session'
-    const mayOpenNew = destination !== undefined && destination !== null
-      && destination.newTarget !== null && destination.newTarget !== undefined
-    const choice = picked === 'new' && !mayOpenNew ? 'session' : picked ?? defaultChoice
+    const mayOpenNew = destination?.canPickNew === true || (destination?.canPickNew === undefined
+      && destination !== undefined && destination !== null
+      && destination.newTarget !== null && destination.newTarget !== undefined)
+    const choice = destination?.choice === 'new' && mayOpenNew
+      ? 'new'
+      : destination?.choice === 'session'
+        ? 'session'
+        : defaultChoice
 
     /** The destination this submit will use: this conversation, or a new one. */
-    const chosenTarget = destination === undefined || destination === null
-      ? null
-      : choice === 'new' && destination.newTarget !== null && destination.newTarget !== undefined
-        ? destination.newTarget
-        : destination.sessionTarget ?? null
+    const chosenTarget = destination?.chosenTarget !== undefined
+      ? destination.chosenTarget
+      : destination === undefined || destination === null
+        ? null
+        : choice === 'new' && mayOpenNew && destination.newTarget !== null && destination.newTarget !== undefined
+          ? destination.newTarget
+          : destination.sessionTarget ?? null
 
     // Informational only: another message to one conversation queues behind this
     // one instead of refusing it, so the dialog warns and still saves.
@@ -5383,7 +5689,7 @@ function createClientPlugin(require) {
     const update = (patch) => setSelection(current => ({ ...current, ...patch }))
 
     const submit = async () => {
-      if (busy || tooSoon) return
+      if (busy || tooSoon || destination?.canSubmit === false) return
       setBusy(true)
       setError(null)
       try {
@@ -5505,20 +5811,38 @@ function createClientPlugin(require) {
               type: 'button',
               className: 'dsm-seg dsm-seg-wide' + (choice === 'new' ? ' dsm-seg-on' : ''),
               'aria-pressed': choice === 'new',
-              disabled: busy || destination.newTarget === null || destination.newTarget === undefined,
-              title: destination.workspaceTitle,
-              onClick: () => setPicked('new'),
+              disabled: busy || !mayOpenNew,
+              title: typeof destination.workspaceTitle === 'string' && destination.workspaceTitle.length > 0
+                ? destination.workspaceTitle + (typeof destination.workspacePath === 'string' && destination.workspacePath.length > 0
+                  ? ' — ' + destination.workspacePath
+                  : '')
+                : undefined,
+              'data-workspace-path': destination.workspacePath,
+              onClick: () => monitor?.pick('new'),
             }, t('panel.newConversation')),
             h('button', {
               type: 'button',
               className: 'dsm-seg dsm-seg-wide' + (choice === 'session' ? ' dsm-seg-on' : ''),
               'aria-pressed': choice === 'session',
               disabled: busy,
-              onClick: () => setPicked('session'),
+              onClick: () => monitor?.pick('session'),
             }, t('dialog.thisConversation'))),
-          destination.unavailable === true
-            ? h('p', { className: 'dsm-hint' }, t('dialog.newUnavailable'))
-            : null),
+          destination.hintKey === 'dialog.targetsError'
+            ? h('div', { className: 'dsm-dest-msg' },
+              h('p', { className: 'dsm-hint', role: 'status' }, t('dialog.targetsError')),
+              destination.retryable === true && monitor !== null
+                ? h('button', {
+                  type: 'button',
+                  className: 'dsm-link',
+                  disabled: busy,
+                  onClick: () => monitor.retry(),
+                }, t('dialog.retryTargets'))
+                : null)
+            : destination.hintKey === 'dialog.checkingDestination'
+              ? h('p', { className: 'dsm-hint dsm-dest-checking', role: 'status' }, t('dialog.checkingDestination'))
+              : destination.hintKey === 'dialog.newUnavailable'
+                ? h('p', { className: 'dsm-hint' }, t('dialog.newUnavailable'))
+                : null),
 
       h('p', { className: `dsm-summary${tooSoon ? ' dsm-summary-bad' : ''}`, role: 'status' }, summary),
       peak === null
@@ -5581,7 +5905,7 @@ function createClientPlugin(require) {
         h('button', {
           type: 'button',
           className: 'dsm-btn dsm-btn-primary',
-          disabled: busy || tooSoon,
+          disabled: busy || tooSoon || destination?.canSubmit === false,
           onClick: submit,
         }, busy ? h('span', { className: 'dsm-spinner', 'aria-hidden': 'true' }) : null, primaryLabel)))),
       document.body)
@@ -5763,25 +6087,14 @@ function createClientPlugin(require) {
     const modelName = useSessionModelName(sessionId)
     const [open, setOpen] = useState(false)
     const zone = useMemo(currentZone, [])
-    // The dialog names a destination, so it needs the same `/targets` answer the
-    // editor reads, and the list the tab already holds so it can warn about a
-    // second message to one conversation. Both are loaded when the dialog opens:
-    // no new endpoint, no polling.
+    // The list the tab already holds lets the dialog warn about a second message
+    // to one conversation. Destination data is revalidated by the dialog itself.
     useSyncExternalStore(subscribeAll, allSnapshot, () => 0)
-    const [targets, setTargets] = useState(targetCache.value)
 
     useEffect(() => {
       if (!open) return undefined
       void loadAll()
-      let cancelled = false
-      loadTargets().then((value) => {
-        if (!cancelled) setTargets(value)
-      }, () => {
-        if (!cancelled) setTargets(null)
-      })
-      return () => {
-        cancelled = true
-      }
+      return undefined
     }, [open])
 
     useEffect(() => {
@@ -5819,7 +6132,6 @@ function createClientPlugin(require) {
     rememberOpenSession(sessionId)
 
     const environment = { t, sessionId, draft, attachmentIds, inputActions }
-    const destination = destinationChoices(targets, sessionId)
 
     return h(React.Fragment, null,
       h('button', {
@@ -5846,7 +6158,7 @@ function createClientPlugin(require) {
           repeatLocked: attachmentIds.length > 0,
           previewText: draft,
           attachmentCount: attachmentIds.length,
-          destination,
+          sessionId,
           others: allState.items,
           onClose: () => setOpen(false),
           onSubmit: async (plan) => {
@@ -9237,6 +9549,8 @@ function createClientPlugin(require) {
 .dsm-repeat-body{display:flex;flex-direction:column;gap:6px}
 .dsm-hint{margin:0;font-size:11.5px;line-height:1.45;color:var(--dsw-alias-label-secondary,#71717a)}
 .dsm-hint-warn{color:var(--dsw-alias-state-warn-primary,#b45309)}
+.dsm-dest-msg{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.dsm-dest-checking{color:var(--dsw-alias-label-secondary,#71717a)}
 .dsm-error{margin:0;font-size:12px;line-height:1.45;color:var(--dsw-alias-state-error-primary,#dc2626)}
 .dsm-foot{display:flex;justify-content:flex-end;gap:8px;padding-top:4px}
 .dsm-spinner{width:12px;height:12px;margin-right:6px;border-radius:50%;border:2px solid rgba(255,255,255,.45);
@@ -9897,6 +10211,12 @@ function createClientPlugin(require) {
       destinationText,
       newConversationTarget,
       destinationChoices,
+      destinationUiState,
+      targetsCheckState,
+      createDestinationMonitor,
+      normalizeTargets,
+      targetCache,
+      loadTargets,
       workspaceForSession,
       settledLabelKey,
       targetKey,

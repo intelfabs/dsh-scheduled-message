@@ -41,6 +41,9 @@
   "dialog.destination": "发送到",
   "dialog.thisConversation": "当前会话",
   "dialog.newUnavailable": "找不到此会话所属的工作区，因此无法从这里创建新会话。",
+  "dialog.checkingDestination": "正在检查发送目标…",
+  "dialog.targetsError": "无法检查此会话所属的工作区。",
+  "dialog.retryTargets": "重试",
   "dialog.conflictHint": "这个时间前后已经有一条消息发往同一会话，这条可能要等前一轮结束才会送达。",
 
   "repeat.daily": "每天",

@@ -1025,3 +1025,123 @@ passes that require a human/Desktop session are not claimed as executed here.
   and borders. This intentionally keeps the historical button contrast (white on `#F97316` is
   2.80:1; hover 3.20:1) instead of the 4.5:1 target for those filled buttons; the client test pin
   prevents the darker background tokens from returning accidentally.
+
+## 12. Fresh destination resolution in the Schedule dialog
+
+### 12.1 Defect and pre-fix diagnosis
+
+The timed compose dialog resolved its destination from one module-level `targetCache` snapshot. The
+cache was filled by the first successful `/targets` answer and never cleared, so a conversation
+created later in the same renderer lifetime was absent forever. Worse, `destinationChoices` mapped
+every non-ready answer — loading, a rejected request, an empty registry answer or a genuinely absent
+session — to the same `unavailable` flag, and the dialog rendered the orange "workspace could not be
+found" hint for all of them. `defaultChoice` was then easy to freeze on **This conversation**.
+
+The live pre-fix pass in `plans/fix-new-conversation-unavailable/evidence/` found:
+
+- an existing long-lived conversation (`Review new function without code edits`) and the task
+  conversation `session-182ae387-2315-42c3-bed1-641fd44c16c0` both showed disabled **New
+  conversation** plus the false hint when the page had been open longer than those sessions
+  (`R1-existing-session-false-hint.png`, `R1-current-session-false-hint.png`);
+- a brand-new conversation created without reloading, `session-8e033cc4-e449-4f2f-b5e8-e12dd7425585`
+  ("R2 cache warm-up check"), showed the same false state (`R2-new-conversation-bug.png`), while
+  `workspace.json` already listed it under workspace `752566b1-…` with the repo path;
+- an immediate post-reload attempt was still grey (`R3-after-reload-still-false-hint.png`). A
+  temporary response-only diagnostic in the installed bundle, removed before the fix, then showed a
+  fresh successful `/targets` answer at 2026-12-23T04:20:47Z containing all five workspaces and all
+  three checked ids (new, reported and current) under `dsh-scheduled-message`; after that reload the
+  original client enabled **New conversation** (`R3-diagnostic-targets-response.png`).
+
+**Diagnosis:** H1 (stale client cache) is the primary defect and is directly confirmed. H3-style
+misreporting is also proven by the code path and is fixed for failures even though the instrumented
+request did not fail. The one earlier grey post-reload observation was consistent with a transient
+H2-like membership omission (the plan's verified `WorkspaceEntity.sessionIds` filter), but it was
+not persistent in the instrumented answer; it is handled by the small Host hardening below.
+
+### 12.2 Final fix
+
+**Client (`client.src.js`, regenerated `client.js`).**
+
+- `loadTargets(force, sessionId)` adds an optional targeted `?sessionId=…` lookup hint. A forced
+  request always starts a distinct fetch (never joins an older in-flight one), carries a monotonic
+  sequence, and only the newest started request may update `targetCache`. Non-forced callers keep
+  their old cache/single-flight behaviour. Rejections and malformed answers set `targetCache.error`
+  without replacing the last good snapshot or caching an empty success.
+- Pure `targetsCheckState`, `destinationUiState` and `createDestinationMonitor` implement and expose
+  the destination state machine. A monitor owns one forced attempt per start/session/retry, ignores
+  stale generations, stops updating after unmount, keeps an explicit `session` or `new` pick sticky,
+  and recomputes the auto-default from the latest fresh snapshot. Pending revalidation locks submit
+  until coordinates are settled; an error leaves **This conversation** usable with **Retry**.
+- `ScheduleDialog` mounts one monitor per session, starts it in an effect and reads snapshots through
+  `useSyncExternalStore`. `ScheduleButton` no longer computes a destination from its own stale local
+  state. The dialog renders **Checking destination…** while pending, a distinct
+  **Couldn’t check this conversation’s workspace.** plus **Retry** for unavailability/fetch/parse
+  errors, and the old `dialog.newUnavailable` copy only when a healthy, non-empty registry really does
+  not contain the conversation. The New button's title exposes both refreshed workspace title and
+  path. New locale keys `dialog.checkingDestination`, `dialog.targetsError` and
+  `dialog.retryTargets` exist in both dictionaries; existing `dialog.newUnavailable` is unchanged.
+- `destinationChoices` stays backward-compatible and now also returns `workspacePath`.
+
+**Host (`index.js`).**
+
+- `workspaceListing()` keeps registry failure distinct from an empty healthy registry. `/targets`
+  still returns the same `workspaces` rows and fields, plus additive `registryAvailable` (`true` for
+  a healthy list, `false` for missing/throwing/invalid registry).
+- With `?sessionId=…`, `/targets` first reports `sessionResolution: "listed"` when already present.
+  Otherwise it checks the live `sessions.get(id).header` and falls back to
+  `sessionPersistence.list()` snapshots. A header whose verified `cwd` matches exactly one listed
+  workspace path adds that session row to the response only. Archived, unknown, ambiguous,
+  unavailable-lookup and already-listed cases fail closed with an additive `sessionResolution` code;
+  no registry or persistence write occurs. Windows path comparison is slash-normalized and
+  case-insensitive; other platforms stay case-sensitive.
+
+**Verified installed-DSH facts used:** DSH 0.3.0-rc.4 `dsh-workspace` `WorkspaceEntity.sessionIds`
+is a getter filtering the durable accounting through the startup/live `sessionPaths` and
+`missingSessionPaths` maps; `dsh-session-store` exposes live sessions through `sessions.get/list()`
+with each session's `header`; `sessionPersistence.list()` snapshots also carry `header`. The original
+follow-up delivery, claiming and storage rules are untouched.
+
+### 12.3 Verification and live evidence
+
+- `npm run build`: passed, bundle regenerated.
+- `npm test`: 94 core tests, 63 client tests, timed-message Host smoke with 449 assertions, and the
+  deterministic follow-up Host smoke all passed (zero failures).
+- `npm run check`: passed — fresh bundle `460253` bytes, 207 literal locale keys checked against 334
+  complete keys in each dictionary.
+- Client coverage now includes stale-cache refresh, fresh answer moving/removing a session, honest
+  pending/error states and Retry, sticky picks across a late refresh and typing, no fetch loop,
+  generation ordering across refresh/session switch/unmount, registry-empty distinctions, the
+  existing happy path, actual fetch cache ordering, and a stateful `ScheduleDialog` wiring test.
+- Host coverage adds healthy/empty/throwing/missing registry distinctions and targeted resolution
+  for live, stored, already-listed, unknown, archived, ambiguous and unavailable cases.
+- Live CUA pass (`plans/fix-new-conversation-unavailable/evidence/`):
+  `T1-02-dialog-opening-check.png` → `T1-03-new-enabled-default.png` and reopened
+  `T1-04-reopened-warm-dialog-settled.png` show checking then enabled/default New with
+  `dsh-scheduled-message — C:\Users\fungk\Downloads\dsh-scheduled-message`;
+  `T2-01-new-conversation-message-settled.png` shows the new post-deploy conversation
+  (`session-1795f413-ae54-4b15-b238-d5e2b46904df`) with a real reply, and
+  `T2-02-new-conversation-dialog-new-enabled.png` shows enabled/new-selected destination.
+  `T3-01…` through `T3-04…` show a 12:50 PM **New conversation** schedule, confirmation, the new
+  session `session-d53283e2-21c3-4d69-ab8e-9e578ca00e53` (title "Fresh scheduled delivery check")
+  containing only the marker plus the model reply, and the newly created conversation's own dialog
+  still enabled. On disk the row reached `sent` at 04:50:00Z, not late.
+  `T4-01…` through `T4-03…` show explicit **This conversation** selected for 1:00 PM, confirmation,
+  and the marker plus reply in the same existing session; the row reached `sent` at 05:00:00Z and
+  workspace membership stayed at 51 sessions / 57 session directories, matching the pre-submit
+  baseline. (T4 was rescheduled from 12:55 to 1:00 PM because its first dialog snapshot missed the
+  30-second minimum lead; it still delivered in the same short real-time pass.)
+  `T5-01…` through `T5-06…` cover reload with the dialog open, reopening on the same session
+  (checking then settled enabled), a cross-workspace conversation in `default-workspace` resolving
+  its own title/path, six rapid switches between it and the repo conversation with draft retained,
+  and explicit **This conversation** remaining selected. `T5-07-narrow-window-dialog.png` is the
+  minimum-width Desktop window (911 px; requested 760 px, OS clamped) showing the dialog fits and
+  scrolls with **New conversation** enabled. `T6-01…`/`T6-02…` show the Scheduled page with the
+  pending T4 row and the follow-up **Queue new session** dialog with source/title/path and destination
+  intact; it was cancelled without creating a row. `cleanup-01-scheduled-accepted-history.png` shows
+  zero waiting and accepted history only. Light theme was the live theme throughout. T7 (live
+  `/targets` failure) was not forced against the running Host and remains covered by automated tests.
+- Deployment backed up the installed plugin to
+  `.backup/desktop-plugin-before-new-conversation-unavailable-20261223-123304`, copied the verified
+  runtime files, and reloaded the plugin. The desktop plugin `package.json` still reports `0.6.0`.
+  Accepted test rows are read-only in the UI; because **Clear history** would also remove two
+  pre-existing user rows, it was not pressed. Earlier user rows and conversations were not deleted.

@@ -7,6 +7,8 @@ a remembered API. File and line references point at the shipped package sources 
 [§7.5](#75-re-verified-on-dsh-030-rc1-052). 0.5.1 did the same for `0.2.2-rc.5` — see
 [§7.4](#74-re-verified-on-dsh-022-rc5-051).
 0.6.0's auto-continue API evidence was read from the installed `0.3.0-rc.3` sources — see §10.
+The current testing build was re-verified on the installed `0.3.0-rc.5` on 2026-12-24 — see
+[§13](#13-verified-on-dsh-030-rc5).
 
 - [1. Scope](#1-scope)
 - [2. Platform facts](#2-platform-facts)
@@ -18,6 +20,7 @@ a remembered API. File and line references point at the shipped package sources 
 - [8. Deviations from PLAN.md](#8-deviations-from-planmd)
 - [9. The Scheduled tab (v2, 0.3.0)](#9-v2)
 - [10. Auto-continue if AI disconnects (0.6.0)](#10-auto-continue)
+- [13. Verified on DSH 0.3.0-rc.5 (0.0.1 testing build)](#13-verified-on-dsh-030-rc5)
 
 ---
 
@@ -1164,3 +1167,60 @@ follow-up delivery, claiming and storage rules are untouched.
   runtime files, and reloaded the plugin. The desktop plugin `package.json` still reports `0.6.0`.
   Accepted test rows are read-only in the UI; because **Clear history** would also remove two
   pre-existing user rows, it was not pressed. Earlier user rows and conversations were not deleted.
+
+<a id="13-verified-on-dsh-030-rc5"></a>
+## 13. Verified on DSH 0.3.0-rc.5 (0.0.1 testing build)
+
+On 2026-12-24 the current repository build (HEAD `3f3c15d`, package version `0.0.1`) was checked
+against the installed **DeepSeek Harness `0.3.0-rc.5`**. `dsh --version` reports `0.3.0-rc.5`, and
+`resources/app/dsh/package.json` also carries `"version": "0.3.0-rc.5"`. No product code change was
+needed for this pass. The check ran under a throwaway `DSH_HOME` with a fresh `web` profile; the
+desktop profile and its stored messages were not modified.
+
+### 13.1 Automated gates
+
+- `npm test` passed: 97 core tests, 69 client tests, the timed-message Host smoke with 453
+  assertions, and 6 follow-up Host tests.
+- `npm run check` passed: committed `client.js` equals a fresh build; 208 literal locale keys were
+  checked against 347 keys in each dictionary; the fresh bundle is 485,881 bytes.
+
+### 13.2 Load, client and routes
+
+- A physical copy of the package (not a symlink) was placed in the throwaway profile, declared in
+  its dependencies and listed in `dsh.profile.bundles`. `dsh --profile web --dump-config` exited 0
+  and printed the `dsh-scheduled-message` layer.
+- `dsh --profile web --no-open --port 0` booted. The HTML boot payload listed
+  `plugins/??dsh-scheduled-message/client.js&rev=…`; fetching it returned HTTP 200. The served
+  bytes were `client.js` from this repository plus DSH's appended source-map comment and included
+  this build's `followups/update` route and `followups.editTitle` copy.
+- After the launch-token login, `GET /api/dsh-scheduled-message/list-all`, `/targets`, `/repeating`,
+  `/followups/sources` and `/followups/list` each returned HTTP 200 with the documented
+  `{ ok: true, value }` envelope.
+- Headless Microsoft Edge rendered the booted UI. **Scheduled** appeared in the sidebar and opened
+  the plugin page with **+ Queue new session**, **Clear history**, and the **ACCEPTED (1)** row for
+  the delivery below, populated from the Host. Both isolated Host runs left stderr empty.
+
+### 13.3 Timed delivery, restart and mutations
+
+- `POST /create` stored a text-only message for `target: { kind: 'new', cwd: <temp workspace>,
+  title: 'RC5 compatibility probe' }` at `dueAt: 2026-12-24T01:42:04.355Z`. It returned `pending`.
+  The plugin's timer marked it `sent` at `2026-12-24T01:42:04.467Z` (112 ms after due),
+  `late: false`, and persisted both the marker and the new
+  `sessionId: session-633862c9-6da4-4250-841b-72295e25765d` in
+  `storages/dsh_scheduled_message.json` (unit `dsh_scheduled_message`, version 2). That status
+  means DSH accepted the prompt; the isolated profile had no model credentials, so this check did
+  not wait for a model reply.
+- A second record was saved at `dueAt: 2026-12-24T01:44:26.283Z`. The isolated Host was stopped
+  before that instant and restarted after it, on a new port. At startup the record was delivered
+  at `2026-12-24T01:44:41.255Z` with a new session id. The 14.972 s delay is below the plugin's
+  one-minute `late` threshold, so it stored `late: false` as designed.
+- On a pending record, `POST /update` changed the text and advanced `updatedAt`;
+  `POST /reschedule` changed `dueAt`; `POST /cancel` moved it to `cancelled`. Creating with
+  `repeat: 'daily'` against the delivered record's live session returned
+  `{ kind: 'automation', taskId, rrule }` with `FREQ=DAILY`, and `GET /repeating` listed that task.
+
+Not repeated in this pass: a model-backed reply, authenticated image/file upload delivery,
+follow-up finishing and edit round trips against a live model, auto-continue after a real
+provider disconnect, or native Desktop input. The automated suites cover those state machines
+against their stand-ins; this pass establishes compatibility of the current Host and browser
+halves with the installed 0.3.0-rc.5 runtime.

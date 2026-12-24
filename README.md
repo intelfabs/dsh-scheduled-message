@@ -99,8 +99,9 @@ adds it to `dsh.profile.bundles` as well. Then restart DSH.
 The market card does the same thing in one click: **Plugins** → **Discover**, search *scheduled
 message*.
 
-Needs DSH `0.2.2-rc.2` or newer (`engines.dsh`), and is verified on `0.2.2-rc.5` and `0.3.0-rc.1` —
-see [Status](#status).
+Needs DSH `0.2.2-rc.2` or newer (`engines.dsh`). The current `0.0.1` testing build is verified on
+DSH `0.3.0-rc.5`; earlier compatibility passes covered `0.2.2-rc.5` and `0.3.0-rc.1` — see
+[Status](#status).
 
 ### Without a package manager
 
@@ -323,6 +324,10 @@ in place — text, destination workspace, and attachments — without cancelling
 record. Existing refs can be removed, new images/files use the normal attach/paste/drop/upload
 flows, and optimistic-concurrency conflicts preserve the draft for a deliberate retry. The source
 session stays fixed. All automated core, client, timed-Host, follow-up-Host and static checks pass.
+The current build is also verified on **DSH `0.3.0-rc.5`**: in a fresh throwaway `web` profile
+the real CLI loaded the plugin, served the current browser bundle, rendered the Scheduled tab, and
+completed live create → timer delivery → accepted-record plus update, reschedule, cancel and
+Repeat checks. The pass is documented in [`docs/DETAIL.md` §13](docs/DETAIL.md#13-verified-on-dsh-030-rc5).
 
 **0.7.1 (patch release):** the **Follow-up sessions** feature described
 above remains implemented, and the timed **Schedule message** dialog now revalidates its destination

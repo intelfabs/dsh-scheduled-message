@@ -1226,7 +1226,7 @@ against their stand-ins; this pass establishes compatibility of the current Host
 halves with the installed 0.3.0-rc.5 runtime.
 
 <a id="14-verified-on-dsh-040-rc1"></a>
-## 14. Verified on DSH 0.4.0-rc.1 (0.6.1 patch release)
+## 14. Verified on DSH 0.4.0-rc.1 (0.7.2 patch release)
 
 On 2026-12-28 the current build was checked against installed **DeepSeek Harness `0.4.0-rc.1`**.
 `resources/app/dsh/package.json` reports `"version": "0.4.0-rc.1"`. Two defects appeared after

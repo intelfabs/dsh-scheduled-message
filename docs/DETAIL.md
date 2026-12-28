@@ -1224,3 +1224,40 @@ follow-up finishing and edit round trips against a live model, auto-continue aft
 provider disconnect, or native Desktop input. The automated suites cover those state machines
 against their stand-ins; this pass establishes compatibility of the current Host and browser
 halves with the installed 0.3.0-rc.5 runtime.
+
+<a id="14-verified-on-dsh-040-rc1"></a>
+## 14. Verified on DSH 0.4.0-rc.1 (0.6.1 patch release)
+
+On 2026-12-28 the current build was checked against installed **DeepSeek Harness `0.4.0-rc.1`**.
+`resources/app/dsh/package.json` reports `"version": "0.4.0-rc.1"`. Two defects appeared after
+the runtime update; both were fixed with no product change left outstanding.
+
+### 14.1 Renamed timer service (404 on all plugin routes)
+
+- DSH `0.4.0-rc.1`'s `@deepseek-ai/cordis-plugin-timer` registers `std:timer` and mixes `timeout`
+  onto Context; Cordis 4.3 throws `cannot get property "timer" without inject` on undeclared reads.
+- `ctx.inject([... 'timer'])` in `index.js` never fired, so no `/api/dsh-scheduled-message/*`
+  route registered. The browser got `404 not found` for `/list-all` and `/followups/list`, mapping
+  to `error.generic` and `followups.error.generic` while the tab showed `0 messages waiting`.
+- Fix: `lib/core.js` exports `timerOf(ctx)`, preferring legacy `ctx.timer`, then `ctx.timeout`,
+  then a disposable `setTimeout` bound to `ctx.effect`; `index.js` dropped `'timer'` from its
+  required injection and `lib/followup-host.js` uses `core.timerOf(ctx)`.
+- Isolated real DSH `0.4.0-rc.1` web profile: all four probed routes returned `200 {"ok":true,...}`
+  with empty stderr; `POST /create` with a 32 s lead moved `pending` → `sent` at due +94 ms and
+  created the target session.
+
+### 14.2 Orphaned `sending` row could not be deleted
+
+- A plugin reload/toggle during an in-flight delivery left a record in `sending` with no live
+  delivery promise; `/cancel` accepted only `pending` or `failed`, so Delete returned `not-pending`.
+- Fix: `Scheduler.delivering` tracks active `deliver()` calls, and `/cancel` permits cancelling a
+  `sending` record when it is not in that set. Isolated real Host confirmed `POST /cancel` on a
+  stored orphan returned `ok:true` with `status:"cancelled"` and issued no prompt.
+
+### 14.3 Gates and live Desktop check
+
+- `npm run build`, `npm test` (99 core, 69 client, 455 Host assertions, 6 follow-up Host tests)
+  and `npm run check` passed.
+- Desktop plugin deployed and DSH restarted: the previously stuck row was delivered at startup
+  (`status:"sent"`), the Scheduled tab showed `0 messages waiting`, `ACCEPTED (1)`, and no error
+  notices. Isolated verification homes were removed; no commit or push was made in this run.

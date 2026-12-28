@@ -98,6 +98,7 @@ import {
   sortPendingRecords,
   summariseTitle,
   timerDelay,
+  timerOf,
   to24Hour,
   toMeridiem,
   transitionFollowup,
@@ -2541,4 +2542,54 @@ test('followupAttachmentSummary counts images and files for the preview', () => 
     followupAttachmentSummary(mintedFollowup({ images: [FOLLOWUP_IMAGE], fileIds: ['stage-1', 'stage-2'] })),
     { count: 3, imageCount: 1, fileCount: 2, labelKind: 'mixed' },
   )
+})
+
+test('timerOf resolves the legacy timer, the Context mixin and the effect fallback', () => {
+  let fired = 0
+  const legacy = { timeout: (callback, delay) => { fired += delay; return () => { fired -= delay } } }
+  assert.equal(timerOf({ timer: legacy }), legacy)
+
+  let mixinArgs
+  const mixed = {
+    timeout(callback, delay) {
+      mixinArgs = [callback, delay]
+      return () => { mixinArgs = undefined }
+    },
+  }
+  const fromMixin = timerOf(mixed)
+  const callback = () => {}
+  const cancel = fromMixin.timeout(callback, 250)
+  assert.deepEqual(mixinArgs, [callback, 250])
+  cancel()
+  assert.equal(mixinArgs, undefined)
+
+  // Cordis 4.3 throws on undeclared service reads; a fiber-bound setTimeout works.
+  const cordisLike = {
+    get timer() {
+      throw new Error('cannot get property "timer" without inject')
+    },
+    effect(run) { return run() },
+  }
+  let invoked = 0
+  const fromEffect = timerOf(cordisLike)
+  const cancelEffect = fromEffect.timeout(() => { invoked += 1 }, 0)
+  assert.equal(typeof cancelEffect, 'function')
+  cancelEffect()
+})
+
+test('timerOf fallback fires once and cleans up with the context effect', () => {
+  let cleanup
+  let cleanupCalls = 0
+  const ctx = {
+    effect(run) {
+      cleanup = run()
+      return () => { cleanupCalls += 1; cleanup() }
+    },
+  }
+  let invoked = 0
+  const cancel = timerOf(ctx).timeout(() => { invoked += 1 }, 5)
+  assert.equal(typeof cancel, 'function')
+  cancel()
+  assert.equal(cleanupCalls, 1)
+  assert.equal(invoked, 0)
 })

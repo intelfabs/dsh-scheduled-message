@@ -319,7 +319,16 @@ npm run check     # static gates
 
 ## Status
 
-**0.0.1 (GitHub testing build; not yet published to npm):** waiting follow-ups can now be edited
+**0.6.1 (patch release; not yet published to npm):** verified on **DSH `0.4.0-rc.1`**.
+DSH `0.4.0-rc.1` renamed the Cordis timer service from `timer` to `std:timer` and Cordis 4.3
+refuses undeclared service reads; the Host now resolves a disposable timer through `timerOf(ctx)`
+(`ctx.timer`, `ctx.timeout` mixin, or a `ctx.effect`-bound `setTimeout`) instead of injecting the
+legacy `timer` service, so all routes register again. `/cancel` also clears an orphaned `sending`
+record left behind by an interrupted delivery. `npm test` passes 99 core tests, 69 client tests,
+the timed-message Host smoke (455 assertions) and 6 follow-up Host tests; `npm run check` passes.
+See [`docs/DETAIL.md` §14](docs/DETAIL.md#14-verified-on-dsh-040-rc1).
+
+**0.0.1 (testing build):** waiting follow-ups can now be edited
 in place — text, destination workspace, and attachments — without cancelling or recreating the
 record. Existing refs can be removed, new images/files use the normal attach/paste/drop/upload
 flows, and optimistic-concurrency conflicts preserve the draft for a deliberate retry. The source

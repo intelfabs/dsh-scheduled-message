@@ -1085,6 +1085,44 @@ function timerDelay(dueMs, nowMs) {
 }
 
 /**
+ * Resolve a disposable `timeout(callback, delay)` helper across DSH timer APIs.
+ *
+ * DSH 0.4.0-rc.1's `@deepseek-ai/cordis-plugin-timer` registers the service as
+ * `std:timer`, and Cordis 4.3 refuses undeclared property reads such as
+ * `ctx.timer` or `ctx.get('timer')` from a child scope. Prefer the legacy
+ * `ctx.timer` where available (older DSH and test harnesses), then the
+ * `ctx.timeout` mixin, then a disposable `setTimeout` bound to `ctx.effect`.
+ * @param ctx - Host context that owns the timer helpers.
+ * @returns an object with a disposable `timeout` method.
+ */
+function timerOf(ctx) {
+  try {
+    const legacy = ctx?.timer
+    if (typeof legacy?.timeout === 'function') return legacy
+  } catch { /* undeclared service on Cordis 4.3 */ }
+  try {
+    if (typeof ctx?.timeout === 'function') return { timeout: (callback, delay) => ctx.timeout(callback, delay) }
+  } catch { /* no mixin */ }
+  const effect = typeof ctx?.effect === 'function' ? (run) => ctx.effect(run) : (run) => run()
+  return {
+    timeout(callback, delay) {
+      let dispose
+      let fired = false
+      dispose = effect(() => {
+        const timer = setTimeout(() => {
+          if (fired) return
+          fired = true
+          if (typeof dispose === 'function') dispose()
+          callback()
+        }, delay)
+        return () => clearTimeout(timer)
+      })
+      return typeof dispose === 'function' ? dispose : () => { fired = true }
+    },
+  }
+}
+
+/**
  * Whether a delivery happened long enough after its due instant to be reported late.
  * @param dueMs - the instant the message was due.
  * @param deliveredMs - the instant delivery settled.
@@ -2610,7 +2648,7 @@ function followupAttachmentSummary(record) {
   return { count, imageCount, fileCount, labelKind }
 }
 
-return { NS, DOMAIN_NAME, MIN_LEAD_MS, MAX_TEXT_CHARS, MAX_IMAGES, MAX_PENDING, MAX_TITLE_CHARS, MAX_TIMER_DELAY_MS, LATE_THRESHOLD_MS, RETENTION_MS, DOMAIN_VERSION, COMPATIBLE_VERSIONS, RECORD_STATUSES, MAX_ERROR_CHARS, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGE_BYTES, SENT_WINDOW_MS, CONFLICT_WINDOW_MS, REPEAT_FREQUENCIES, CONTINUE_PROMPT, AUTO_CONTINUE_CHOICES, AUTO_CONTINUE_MAX_CAP, AUTO_CONTINUE_FAILURE_CODES, AUTO_CONTINUE_DELAYS_MS, AUTO_CONTINUE_STATES, pad2, toMeridiem, to24Hour, formatClock, parseLocalDate, isValidTimeZone, localParts, zoneOffsetMs, wallClockToInstant, buildRrule, skipsShortMonths, summariseTitle, validateCreateRequest, migrateRecord, parseRecord, nextUpdatedAt, resolveSessionId, validateTarget, estimateBase64Bytes, checkMessageContent, validateMessageContent, validateMerged, validateUpdateRequest, isAutoContinueFailure, autoContinueRetryDelayMs, autoContinueUnresolved, earliestAutoContinue, earliestPending, timerDelay, isLate, pruneTargets, historyTargets, pendingSummary, dayLabel, sortPendingRecords, sameConversationConflict, groupRecords, countPending, describeDue, describeZone, DEEPSEEK_PEAK_UTC_MINUTES, isDeepSeekPeak, isDeepSeekModel, describePeakWindows, deepSeekPeakNotice, FOLLOWUP_DOMAIN_NAME, FOLLOWUP_DOMAIN_VERSION, FOLLOWUP_TABLE, FOLLOWUP_STATUSES, FOLLOWUP_STABILITY_WINDOW_MS, FOLLOWUP_MAX_PENDING, FOLLOWUP_HISTORY_MS, FOLLOWUP_RETENTION_MS, FOLLOWUP_MAX_ERROR_CHARS, FOLLOWUP_REQUEST_PREFIX, FOLLOWUP_MAX_FAILURE_CODE_CHARS, FOLLOWUP_ACTIONS, followupDigest, followupProposedSessionId, followupRequestId, validateFollowupCreate, validateFollowupEdit, mergeFollowupEdit, parseFollowupRecord, parseFollowupRecordSafe, mintFollowupRecord, transitionFollowup, followupShortId, followupSourceEligible, followupSourceTitle, followupSourceRow, followupRecentSources, followupSearchSources, followupTitleNeedsId, followupWorkspaceLabel, isFollowupPending, isFollowupHistoryEligible, isFollowupClearable, followupClearable, followupPruneTargets, followupAttachmentSummary }
+return { NS, DOMAIN_NAME, MIN_LEAD_MS, MAX_TEXT_CHARS, MAX_IMAGES, MAX_PENDING, MAX_TITLE_CHARS, MAX_TIMER_DELAY_MS, LATE_THRESHOLD_MS, RETENTION_MS, DOMAIN_VERSION, COMPATIBLE_VERSIONS, RECORD_STATUSES, MAX_ERROR_CHARS, MAX_IMAGE_BYTES, MAX_MESSAGE_IMAGE_BYTES, SENT_WINDOW_MS, CONFLICT_WINDOW_MS, REPEAT_FREQUENCIES, CONTINUE_PROMPT, AUTO_CONTINUE_CHOICES, AUTO_CONTINUE_MAX_CAP, AUTO_CONTINUE_FAILURE_CODES, AUTO_CONTINUE_DELAYS_MS, AUTO_CONTINUE_STATES, pad2, toMeridiem, to24Hour, formatClock, parseLocalDate, isValidTimeZone, localParts, zoneOffsetMs, wallClockToInstant, buildRrule, skipsShortMonths, summariseTitle, validateCreateRequest, migrateRecord, parseRecord, nextUpdatedAt, resolveSessionId, validateTarget, estimateBase64Bytes, checkMessageContent, validateMessageContent, validateMerged, validateUpdateRequest, isAutoContinueFailure, autoContinueRetryDelayMs, autoContinueUnresolved, earliestAutoContinue, earliestPending, timerDelay, timerOf, isLate, pruneTargets, historyTargets, pendingSummary, dayLabel, sortPendingRecords, sameConversationConflict, groupRecords, countPending, describeDue, describeZone, DEEPSEEK_PEAK_UTC_MINUTES, isDeepSeekPeak, isDeepSeekModel, describePeakWindows, deepSeekPeakNotice, FOLLOWUP_DOMAIN_NAME, FOLLOWUP_DOMAIN_VERSION, FOLLOWUP_TABLE, FOLLOWUP_STATUSES, FOLLOWUP_STABILITY_WINDOW_MS, FOLLOWUP_MAX_PENDING, FOLLOWUP_HISTORY_MS, FOLLOWUP_RETENTION_MS, FOLLOWUP_MAX_ERROR_CHARS, FOLLOWUP_REQUEST_PREFIX, FOLLOWUP_MAX_FAILURE_CODE_CHARS, FOLLOWUP_ACTIONS, followupDigest, followupProposedSessionId, followupRequestId, validateFollowupCreate, validateFollowupEdit, mergeFollowupEdit, parseFollowupRecord, parseFollowupRecordSafe, mintFollowupRecord, transitionFollowup, followupShortId, followupSourceEligible, followupSourceTitle, followupSourceRow, followupRecentSources, followupSearchSources, followupTitleNeedsId, followupWorkspaceLabel, isFollowupPending, isFollowupHistoryEligible, isFollowupClearable, followupClearable, followupPruneTargets, followupAttachmentSummary }
 })()
 
 const EN = {

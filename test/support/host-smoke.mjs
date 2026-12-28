@@ -631,6 +631,13 @@ export async function runHostSmoke() {
   const cancelUnknown = await body(created('/cancel'), { body: { id: 'nope' } })
   equal(cancelUnknown.error?.code, 'not-found', 'an unknown record is reported')
 
+  // An orphaned `sending` row left by an interrupted plugin can be deleted.
+  const orphan = await schedule(host, { text: 'orphaned', status: 'sending' })
+  const promptCountBeforeOrphanCancel = host.prompts.length
+  const cancelOrphan = await body(created('/cancel'), { body: { id: orphan.id } })
+  equal(cancelOrphan.value.message.status, 'cancelled', 'Cancel clears an orphaned sending record')
+  equal(host.prompts.length, promptCountBeforeOrphanCancel, 'cancelling an orphan does not prompt')
+
   // 8. Rescheduling moves the stored instant and refuses a stale one.
   const movable = await schedule(host, { text: 'move me' })
   const target = new Date(Date.now() + 3_600_000).toISOString()

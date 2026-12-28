@@ -51,6 +51,7 @@ import {
   sortPendingRecords,
   summariseTitle,
   timerDelay,
+  timerOf,
   validateCreateRequest,
   validateMerged,
   validateUpdateRequest,
@@ -333,6 +334,8 @@ class Scheduler {
     this.armSeq = 0
     this.chain = Promise.resolve()
     this.stopping = false
+    /** Ids whose `deliver()` is currently awaiting a real prompt. */
+    this.delivering = new Set()
     /** @type {any} */
     this.schedule = undefined
     /** Uploaded-but-unclaimed files, oldest first. */
@@ -791,7 +794,9 @@ class Scheduler {
       const nextMs = Math.min(deliveryMs, autoMs)
       if (seq !== this.armSeq || this.stopping || !Number.isFinite(nextMs)) return
       const delay = timerDelay(nextMs, Date.now())
-      this.timer = this.ctx.timer.timeout(() => {
+      const timerService = timerOf(this.ctx)
+      if (timerService === undefined) throw new Error('DSH timer service is unavailable')
+      this.timer = timerService.timeout(() => {
         this.timer = undefined
         void this.pump()
       }, delay)
@@ -925,6 +930,7 @@ class Scheduler {
     const record = table.get(id)
     if (record === undefined) return undefined
     if (record.status !== 'pending' && record.status !== 'sending') return record
+    this.delivering.add(id)
     const sending = parseRecord({ ...record, status: 'sending', updatedAt: nextUpdatedAt(record.updatedAt, Date.now()) })
     await table.put(id, sending)
     const signal = AbortSignal.timeout(DELIVERY_TIMEOUT_MS)
@@ -977,6 +983,7 @@ class Scheduler {
       this.ctx.logger?.warn?.('dsh-scheduled-message: delivery of ' + id + ' failed: ' + failed.error)
       return failed
     } finally {
+      this.delivering.delete(id)
       void this.rearm()
     }
   }
@@ -1862,7 +1869,10 @@ async function handleRepeating(scheduler) {
 export function apply(ctx) {
   const scheduler = new Scheduler(ctx)
 
-  ctx.inject(['storageDomain', 'sessionController', 'connection', 'attachments', 'fileUploads', 'timer'], (scope) => {
+  // `timer` is not injected here: DSH 0.4.0-rc.1 renamed that service to
+  // `std:timer` and mixes `timeout` onto Context. timerOf() resolves both
+  // layouts so a missing legacy service can never block route registration.
+  ctx.inject(['storageDomain', 'sessionController', 'connection', 'attachments', 'fileUploads'], (scope) => {
     scheduler.ctx = scope
     const followups = createFollowupHost(scope, followupCore, {
       domainSpec: followupDomain,
@@ -2006,6 +2016,9 @@ export function apply(ctx) {
         }
         return await settleMutation(scheduler, body.value.id, (record) => (
           record.status === 'pending' || record.status === 'failed'
+          // A plugin reload or host crash can leave `sending` behind with no
+          // live delivery promise. Allow the user to delete that orphan.
+          || (record.status === 'sending' && !scheduler.delivering.has(record.id))
             ? { status: 'cancelled', autoContinue: null }
             : null
         ))

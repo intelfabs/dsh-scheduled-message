@@ -319,7 +319,8 @@ npm run check     # static gates
 
 ## Status
 
-**0.7.2 (patch release; not yet published to npm):** verified on **DSH `0.4.0-rc.1`**.
+**0.7.2 (patch release; not yet published to npm):** verified on **DSH `0.4.0-rc.1`** and
+re-verified unchanged on **DSH `0.4.0-rc.2`** (2026-12-30, [`docs/DETAIL.md` §15](docs/DETAIL.md#15-re-verified-on-dsh-040-rc2-no-code-change)).
 DSH `0.4.0-rc.1` renamed the Cordis timer service from `timer` to `std:timer` and Cordis 4.3
 refuses undeclared service reads; the Host now resolves a disposable timer through `timerOf(ctx)`
 (`ctx.timer`, `ctx.timeout` mixin, or a `ctx.effect`-bound `setTimeout`) instead of injecting the

@@ -1261,3 +1261,26 @@ the runtime update; both were fixed with no product change left outstanding.
 - Desktop plugin deployed and DSH restarted: the previously stuck row was delivered at startup
   (`status:"sent"`), the Scheduled tab showed `0 messages waiting`, `ACCEPTED (1)`, and no error
   notices. Isolated verification homes were removed; no commit or push was made in this run.
+
+## 15. Re-verified on DSH 0.4.0-rc.2 (no code change)
+
+On 2026-12-30 the same 0.7.2 build was checked against the installed **DeepSeek Harness
+`0.4.0-rc.2`** after a DSH update. The only upgrade guide published for rc.2 concerns POSIX file
+modes (`0644` for new text files); no API used by this plugin changed.
+
+- `npm run check` passed; `npm test` passed (99 core, 69 client, timed-message Host smoke with
+  455 assertions, 6 follow-up Host tests).
+- Isolated real DSH `0.4.0-rc.2` web profile (temporary DSH_HOME, plugin installed as a profile
+  bundle): `GET /list-all`, `/targets`, `/repeating`, `/followups/list` and `/followups/sources`
+  all returned `200 {"ok":true,...}`. The served page preloaded `dsh-scheduled-message/client.js`,
+  and that bundle returned 200 and contained the Scheduled UI and the follow-up edit keys.
+- `POST /create` with a 36 s lead and a `kind:"new"` target moved `pending` → `sent` at the due
+  instant and created the target session. Host stderr held only Node's SQLite experimental warning.
+- Live Desktop on DSH `0.4.0-rc.2` (GUI `http://127.0.0.1:6407`): the sidebar shows **Scheduled**;
+  opening it showed `0 messages waiting`, `Nothing scheduled` and `+ Queue new session` with no
+  error notices. The composer showed the plugin's **Schedule** button (disabled, `Type a message
+  first`) on an empty draft.
+- The installed Desktop plugin copy had runtime files identical to the repo but stale
+  `locale/*.json` (334 of 347 keys), `package.json`, README, docs and scripts. The full package was
+  synced from the repo; runtime code did not change. Backup:
+  `.backup/desktop-plugin-before-rc2-sync-20261230-121555`.
